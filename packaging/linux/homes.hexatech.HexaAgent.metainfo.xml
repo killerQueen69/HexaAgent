@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>homes.hexatech.HexaAgent</id>
+  <name>HexaAgent</name>
+  <summary>Desktop controls and automation for Home Assistant</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="homes.hexatech">
+    <name>Hexa Tech</name>
+  </developer>
+  <description>
+    <p>
+      Connect your computer to Home Assistant. Run entity shortcuts, control
+      desktop audio and playback, expose hardware and presence sensors, receive
+      interactive alerts, and set up remote wake, lock, and shutdown. HexaAgent
+      also provides local microphone controls, camera-use awareness, and
+      optional door-triggered privacy.
+    </p>
+  </description>
+  <launchable type="desktop-id">homes.hexatech.HexaAgent.desktop</launchable>
+  <url type="homepage">https://github.com/killerQueen69/HexaAgent</url>
+  <url type="bugtracker">https://github.com/killerQueen69/HexaAgent/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="@VERSION@" />
+  </releases>
+</component>

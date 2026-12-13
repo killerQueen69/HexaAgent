@@ -1,0 +1,22 @@
+Licenses for dependencies included in HexaAgent desktop builds
+
+{{#each licenses}}
+===============================================================================
+{{name}} ({{id}})
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+  {{#if (eq crate.name "option-ext")}}
+    Source code is available at https://crates.io/api/v1/crates/option-ext/{{crate.version}}/download
+  {{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
+===============================================================================
+PawnIO.Modules 0.2.12 (LGPL-2.1-or-later)
+  Windows builds embed signed AMDFamily17.bin, IntelMSR.bin, and IntelPCHThermal.bin
+  modules communicated with via the PawnIO device IO control interface.
+  Source code is available at https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12
+  License text: PAWNIO-COPYING.txt (Windows installer) and assets/pawnio/COPYING (source repository)
+

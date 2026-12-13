@@ -1,0 +1,94 @@
+name: Native release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Build release packages
+    uses: ./.github/workflows/package.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+
+  publish:
+    name: Sign Linux packages and publish GitHub Release
+    needs: packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          pattern: hexa-agent-*
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Install Linux signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils debsigs gnupg gpgv rpm
+      - name: Sign, verify, and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          filename="hexa-agent-$version"
+          files=(
+            "$filename-windows-x64.exe"
+            "$filename-macos-apple-silicon.dmg" "$filename-macos-intel.dmg"
+            "$filename-linux-x64.deb" "$filename-linux-arm64.deb"
+            "$filename-linux-x64.rpm" "$filename-linux-arm64.rpm"
+            "$filename-linux-x64.flatpak" "$filename-linux-arm64.flatpak"
+          )
+          cd release-assets
+          for file in "${files[@]}"; do test -s "$file"; done
+          bash ../packaging/linux/sign.sh hexa-agent-release.asc \
+            "${files[@]:3:4}"
+
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+
+          changelog_notes="$RUNNER_TEMP/changelog-section.md"
+          if [[ -f ../CHANGELOG.md ]]; then
+            awk -v ver="$version" '
+              $0 ~ "^## \\[" ver "\\]" { in_section=1; next }
+              in_section && /^## \[/ { exit }
+              in_section && /^\[.*\]: / { exit }
+              in_section { print }
+            ' ../CHANGELOG.md > "$changelog_notes"
+          fi
+
+          {
+            if [[ -s "$changelog_notes" ]]; then
+              cat "$changelog_notes"
+              printf '\n'
+            fi
+            printf '## Downloads\n\nCompare your installer with `SHA256SUMS.txt` or the SHA-256 checksums below.\n'
+            printf 'Windows uses a self-signed certificate and macOS uses ad hoc signing. Check the README for installation help.\n\n'
+            printf '```text\n'
+            cat SHA256SUMS.txt
+            printf '```\n\n### Linux package signing\n\n'
+            printf 'The DEB and RPM installers are signed with this release’s OpenPGP key (also attached as `hexa-agent-release.asc`).\n\n'
+            printf '```text\n'
+            gpg --batch --show-keys --fingerprint hexa-agent-release.asc
+            printf '```\n\n<details><summary>Public key</summary>\n\n```text\n'
+            cat hexa-agent-release.asc
+            printf '```\n\n</details>\n'
+          } > "$RUNNER_TEMP/hexa-agent-release.md"
+
+          release_flags=()
+          if [[ ! -s "$changelog_notes" ]]; then
+            release_flags+=(--generate-notes)
+          fi
+
+          gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS.txt hexa-agent-release.asc \
+            --title "HexaAgent $RELEASE_TAG" --notes-file "$RUNNER_TEMP/hexa-agent-release.md" \
+            --verify-tag "${release_flags[@]}"

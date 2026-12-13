@@ -1,0 +1,4 @@
+[advisories]
+# Transitive dependency of ab_glyph 0.2.32 (latest); informational unmaintained
+# notice with no vulnerability, only used to parse trusted local fonts.
+ignore = ["RUSTSEC-2026-0192"]

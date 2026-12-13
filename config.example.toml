@@ -1,0 +1,73 @@
+# Optional MQTT connection for the Home Assistant microphone switch and computer controls.
+# Configure Home Assistant API shortcuts and door privacy in Settings → Network, Shortcuts, and Mic Privacy.
+host = "" # Set via tray MQTT settings, or enter broker IP/hostname here
+port = 1883
+username = ""
+password = ""
+# node = "linux" # optional; defaults to pc on Windows, mac on macOS, linux on Linux
+
+# Legacy MQTT door protection setting. API-based door protection is managed in the Home Assistant settings.
+door_protection = false
+
+# Enable TLS and set the port to your broker's TLS port (commonly 8883).
+tls = false
+# tls_ca_file = "broker-ca.pem" # Optional PEM CA certificate, relative to this file or absolute
+
+# Opt in from MQTT settings or set any flag here. All default to disabled.
+# remote_lock = false
+# remote_sleep = false
+# remote_display_off = false
+# remote_restart = false
+# remote_shutdown = false
+# remote_wake = false
+# wake_mac = "00:11:22:33:44:55" # Detect or edit in MQTT settings
+# mqtt_power_switch = false # Requires Wake-on-LAN, remote shutdown, and MQTT
+
+# How often to publish selected hardware readings, from 5 to 3600 seconds.
+# metric_interval_secs = 30
+
+# Built-in MPD server port for native Home Assistant media_player integration (active when `media_player = true`).
+# A random 128-bit password is generated automatically and stored in your OS keychain unless set here.
+# mpd_port = 6600
+# mpd_password = ""
+
+# Initial global shortcut; change instantly in the tray menu. UI selection persists in hotkey.json.
+hotkey = "Ctrl+Shift+M"
+
+# Optional per-entity overrides. Manage these in Settings → MQTT Exposure.
+# [entities]
+# microphone = true
+# microphone_use = false # Share active recording app names with Home Assistant.
+# camera_use = false # Share active camera app names with Home Assistant.
+# media_player = false # Expose playback state, metadata, and controls for Home Assistant media_player.
+# cpu_usage = true
+# chip_temperature = true
+# ac_power = true # Binary sensors for AC power connected and battery charging (where supported).
+# lid_state = true # Binary sensor for laptop lid open/closed state (where supported).
+# session = false # Desktop session events (login, logout, session_end, lock, unlock) and lock state sensor.
+# user_idle = false # User input idle duration and last active timestamp sensors.
+# active_window = false # Frontmost application name sensor.
+# active_window_title = false # Privacy toggle: also expose active window title.
+# network = false # Active network interface type (ethernet/wifi), Wi-Fi SSID, and local IP sensors.
+# notifications = false # Receive Home Assistant notifications with optional images and action buttons.
+# custom_commands = false # Master toggle for opt-in [[custom_commands]] below (defaults to true when defined).
+
+# Explicit, opt-in custom commands exposed as Home Assistant button entities.
+# Each entry must specify exactly one of: url (http/https), program (+ optional args/working_dir/timeout_secs), or keys.
+# [[custom_commands]]
+# id = "open_ha"
+# name = "Open Home Assistant"
+# icon = "mdi:home-assistant"
+# url = "https://homeassistant.local:8123"
+#
+# [[custom_commands]]
+# id = "toggle_discord_mute"
+# name = "Toggle Discord Mute"
+# keys = "Ctrl+Shift+M"
+#
+# [[custom_commands]]
+# id = "run_backup"
+# name = "Run Backup"
+# program = "/usr/local/bin/backup.sh"
+# args = ["--quick"]
+# timeout_secs = 60

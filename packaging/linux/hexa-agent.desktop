@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HexaAgent
+Comment=Control microphone mute state and Home Assistant integration
+Exec=hexa-agent --desktop
+Icon=hexa-agent
+Terminal=false
+Categories=Utility;

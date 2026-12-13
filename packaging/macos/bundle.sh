@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+  echo "Usage: $0 /path/to/hexa-agent /path/to/HexaAgent.app" >&2
+  exit 2
+fi
+
+binary=$1
+app=$2
+contents="$app/Contents"
+packaging=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$packaging/../.." && pwd)
+version=${HEXA_AGENT_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)}
+
+[[ -f "$binary" ]] || { echo "Binary not found: $binary" >&2; exit 1; }
+command -v codesign >/dev/null || { echo "codesign is required to create a macOS app bundle" >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+iconset="$work/AppIcon.iconset"
+mkdir -p "$contents/MacOS" "$contents/Resources" "$iconset"
+icon_svg="$work/AppIcon.svg"
+icon_master="$work/AppIcon.png"
+# Pad artwork to Apple macOS HIG icon grid (824x824 squircle inside 1024x1024)
+# so the Dock icon matches neighboring apps instead of rendering oversized.
+/usr/bin/perl -0777 -pe '
+  s/^<\?xml[^>]*\?>\s*//s;
+  s/\srx="24\.05"\s+ry="24\.05"/ rx="38.25" ry="38.25"/;
+  s{(<svg\b[^>]*>)}{my $tag = $1; $tag =~ s/\s+(?:width|height|x|y)=["\x27][^"\x27]*["\x27]//g; $tag =~ s/<svg\b/<svg x="100" y="100" width="824" height="824"/; $tag}e;
+  $_ = qq{<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">\n$_\n</svg>\n};
+' "$repo/assets/hexa-icons.svg" > "$icon_svg"
+sips -s format png -z 1024 1024 "$icon_svg" --out "$icon_master" >/dev/null
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$icon_master" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  doubled=$((size * 2))
+  sips -z "$doubled" "$doubled" "$icon_master" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns -o "$contents/Resources/AppIcon.icns" "$iconset"
+test -s "$contents/Resources/AppIcon.icns"
+cp "$repo/LICENSE" "$contents/Resources/LICENSE"
+cp "$packaging/uninstall.sh" "$contents/Resources/uninstall.sh"
+chmod 755 "$contents/Resources/uninstall.sh"
+if [[ -n ${HEXA_AGENT_NOTICES:-} ]]; then
+  cp "$HEXA_AGENT_NOTICES" "$contents/Resources/THIRD-PARTY-NOTICES.txt"
+fi
+cp "$binary" "$contents/MacOS/hexa-agent"
+chmod 755 "$contents/MacOS/hexa-agent"
+cat > "$contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleDisplayName</key><string>HexaAgent</string>
+<key>CFBundleExecutable</key><string>hexa-agent</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleIdentifier</key><string>com.hexatech.hexa-agent</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>HexaAgent</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSUIElement</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>HexaAgent connects to Home Assistant and your MQTT broker on the local network.</string>
+<key>NSLocationUsageDescription</key><string>HexaAgent uses Location Services only to read your connected Wi-Fi network name (SSID) for Home Assistant.</string>
+<key>NSAppleEventsUsageDescription</key><string>HexaAgent uses Apple Events for Home Assistant power controls and Now Playing media info.</string>
+</dict></plist>
+PLIST
+
+plutil -replace CFBundleVersion -string "$version" "$contents/Info.plist"
+plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+codesign_identity=${HEXA_AGENT_CODESIGN_IDENTITY:--}
+codesign --force --sign "$codesign_identity" "$app"
+codesign --verify --strict "$app"
