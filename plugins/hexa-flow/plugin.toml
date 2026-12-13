@@ -1,0 +1,8 @@
+protocol = 1
+id = "hexaflow"
+name = "HexaFlow"
+version = "0.1.0"
+description = "Cross-platform IF-THEN file automation rules"
+bin = "hexa-flow"
+autostart = true
+capabilities = ["ui", "tray", "notifications", "ha"]

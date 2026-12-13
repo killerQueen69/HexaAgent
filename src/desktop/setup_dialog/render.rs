@@ -3,11 +3,13 @@ use super::super::dialog_canvas::{
     BODY_PX, Canvas, ControlState, SMALL_PX, button_width, fit_text_px, measure_text,
 };
 use super::layout::{Button, ButtonStyle};
+use super::plugin_page::{PluginPageState, paint_plugin_viewport, tone_to_badge};
 use super::rows::tray_location;
 use super::{
-    Action, COMMANDS_PER_PAGE, FOOTER_HEIGHT, LEFT, Page, RIGHT, ROW_TOP_SETTINGS,
-    SHORTCUTS_LIST_GAP, SHORTCUTS_PER_PAGE, STATUS_BAR_HEIGHT, STATUS_BAR_TOP, TAB_HEIGHT,
-    TABS_TOP, View, W, WELCOME_HELP_GAP, WELCOME_HELP_LINE_HEIGHT,
+    Action, COMMANDS_PER_PAGE, FOOTER_HEIGHT, LEFT, PLUGIN_VIEWPORT_BOTTOM_PAD,
+    PLUGIN_VIEWPORT_TOP, Page, RIGHT, ROW_TOP_SETTINGS, SHORTCUTS_LIST_GAP, SHORTCUTS_PER_PAGE,
+    STATUS_BAR_HEIGHT, STATUS_BAR_TOP, TAB_HEIGHT, TABS_TOP, View, W, WELCOME_HELP_GAP,
+    WELCOME_HELP_LINE_HEIGHT,
 };
 
 pub(super) struct PaintInput<'a> {
@@ -23,7 +25,7 @@ pub(super) struct PaintInput<'a> {
     pub(super) physical_h: u32,
 }
 
-pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>) {
+pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>, plugin_ui: &mut PluginPageState) {
     let PaintInput {
         view,
         page,
@@ -122,7 +124,48 @@ pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>) {
             pal.muted,
         );
     }
-    let rows = view.rows(page);
+    let rows = if matches!(page, Page::Plugin(_)) {
+        Vec::new()
+    } else {
+        view.rows(page)
+    };
+    if let Page::Plugin(idx) = page
+        && let Some(plugin) = view.plugins.get(idx)
+    {
+        let hide_header = plugin.ui.as_ref().is_some_and(|doc| doc.hide_host_header);
+        if !hide_header {
+            let back_w = button_width("<- Plugins", 20);
+            let title_x = LEFT + back_w + 14;
+            let restart_reserve = if plugin.enabled {
+                button_width("Restart", 20) + 12
+            } else {
+                0
+            };
+            let chip_w = Canvas::status_chip_width(&plugin.badge);
+            let chip_x = RIGHT.saturating_sub(restart_reserve + chip_w);
+            p.status_chip(
+                chip_x,
+                ROW_TOP_SETTINGS + 3,
+                &plugin.badge,
+                tone_to_badge(plugin.tone),
+            );
+            let max_title_w = chip_x.saturating_sub(title_x + 12);
+            p.text_bold(
+                title_x,
+                ROW_TOP_SETTINGS + 9,
+                &fit_text_px(&plugin.name, max_title_w, BODY_PX, true),
+                BODY_PX,
+                pal.ink,
+            );
+        }
+        let viewport_top = if hide_header {
+            ROW_TOP_SETTINGS
+        } else {
+            PLUGIN_VIEWPORT_TOP
+        };
+        let viewport_bottom = height - FOOTER_HEIGHT - PLUGIN_VIEWPORT_BOTTOM_PAD;
+        paint_plugin_viewport(p, plugin_ui, plugin, viewport_top, viewport_bottom);
+    }
     let row_start = page.row_top();
     if page == Page::Shortcuts {
         let pinned_h = rows.first().map_or(0, |r| r.height(page, 0));
@@ -216,7 +259,7 @@ pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>) {
             .map(Button::visual_left)
             .min()
             .unwrap_or(RIGHT - 10);
-        if let Some((chip_label, chip_tone)) = row.status {
+        if let Some((ref chip_label, chip_tone)) = row.status {
             let chip_w = Canvas::status_chip_width(chip_label);
             let chip_x = text_edge.saturating_sub(chip_w + 10);
             let chip_y = y + (row_height.saturating_sub(28)) / 2;

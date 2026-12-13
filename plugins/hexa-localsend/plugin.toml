@@ -1,0 +1,8 @@
+protocol = 1
+id = "localsend"
+name = "LocalSend"
+version = "0.1.0"
+description = "LAN file & text transfer compatible with LocalSend mobile"
+bin = "hexa-localsend"
+autostart = true
+capabilities = ["ui", "dropzone", "notifications", "clipboard", "ha"]

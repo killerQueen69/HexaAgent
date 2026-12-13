@@ -27,7 +27,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
-          pattern: hexa-agent-*
+          pattern: hexa-*
           merge-multiple: true
           digest-mismatch: error
       - name: Install Linux signing tools
@@ -49,12 +49,62 @@ jobs:
             "$filename-linux-x64.rpm" "$filename-linux-arm64.rpm"
             "$filename-linux-x64.flatpak" "$filename-linux-arm64.flatpak"
           )
+          plugin_files=(
+            "hexa-localsend-$version-windows-x64.exe"
+            "hexa-localsend-$version-macos-apple-silicon"
+            "hexa-localsend-$version-macos-intel"
+            "hexa-localsend-$version-linux-x64"
+            "hexa-localsend-$version-linux-arm64"
+            "hexa-flow-$version-windows-x64.exe"
+            "hexa-flow-$version-macos-apple-silicon"
+            "hexa-flow-$version-macos-intel"
+            "hexa-flow-$version-linux-x64"
+            "hexa-flow-$version-linux-arm64"
+          )
           cd release-assets
-          for file in "${files[@]}"; do test -s "$file"; done
+          for file in "${files[@]}" "${plugin_files[@]}"; do test -s "$file"; done
           bash ../packaging/linux/sign.sh hexa-agent-release.asc \
             "${files[@]:3:4}"
 
-          sha256sum "${files[@]}" > SHA256SUMS.txt
+          python3 - "$version" "$GH_REPO" "$RELEASE_TAG" <<'PY'
+          import hashlib, json, sys, tomllib
+          from pathlib import Path
+
+          version, repo, tag = sys.argv[1:4]
+          plugins = []
+          for pkg in ["hexa-localsend", "hexa-flow"]:
+              manifest = tomllib.loads(Path(f"../plugins/{pkg}/plugin.toml").read_text())
+              targets = {}
+              for platform, ext in [
+                  ("windows-x64", ".exe"),
+                  ("macos-apple-silicon", ""),
+                  ("macos-intel", ""),
+                  ("linux-x64", ""),
+                  ("linux-arm64", ""),
+              ]:
+                  fname = f"{pkg}-{version}-{platform}{ext}"
+                  sha = hashlib.sha256(Path(fname).read_bytes()).hexdigest()
+                  targets[platform] = {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{fname}",
+                      "sha256": sha,
+                  }
+              plugins.append({
+                  "id": manifest["id"],
+                  "name": manifest["name"],
+                  "version": version,
+                  "description": manifest.get("description", ""),
+                  "bin": manifest["bin"],
+                  "capabilities": manifest.get("capabilities", []),
+                  "targets": targets,
+              })
+          catalog = {
+              "protocol": 1,
+              "plugins": plugins,
+          }
+          Path("plugins-catalog.json").write_text(json.dumps(catalog, indent=2) + "\n")
+          PY
+
+          sha256sum "${files[@]}" "${plugin_files[@]}" plugins-catalog.json > SHA256SUMS.txt
 
           changelog_notes="$RUNNER_TEMP/changelog-section.md"
           if [[ -f ../CHANGELOG.md ]]; then
@@ -89,6 +139,6 @@ jobs:
             release_flags+=(--generate-notes)
           fi
 
-          gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS.txt hexa-agent-release.asc \
+          gh release create "$RELEASE_TAG" "${files[@]}" "${plugin_files[@]}" plugins-catalog.json SHA256SUMS.txt hexa-agent-release.asc \
             --title "HexaAgent $RELEASE_TAG" --notes-file "$RUNNER_TEMP/hexa-agent-release.md" \
             --verify-tag "${release_flags[@]}"

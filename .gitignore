@@ -2,6 +2,10 @@
 /dist/
 /third_party/*/target/
 /third_party/*/Cargo.lock
+/plugins/*/target/
+/plugins/*/data/
+/plugins.toml
+/THIRD-PARTY-NOTICES.txt
 /ISSUE_LOG.md
 /config.toml
 config.toml.mqtt.*.tmp
@@ -36,3 +40,7 @@ ha-shortcuts.json
 *.pfx
 *.p8
 *.keychain-db
+
+# Local programmatic UI control & memory profiling harness.
+/src/desktop/ui_probe.rs
+/tools/ui_profile/

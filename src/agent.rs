@@ -12,15 +12,16 @@ mod mqtt_protocol;
 mod network;
 mod network_info;
 pub(crate) mod playback;
+mod plugin_mqtt;
 mod power;
 mod power_os;
 pub(crate) mod session_os;
 mod system;
 mod temp_files;
 
-pub(crate) use custom_commands::{execute as run_custom_command, validate_key_combo};
+pub(crate) use custom_commands::{execute as run_custom_command, open_url, validate_key_combo};
 pub(crate) use door::DoorFocus;
-pub use inbound_notify::{InboundNotification, NotificationActionEvent};
+pub use inbound_notify::{InboundNotification, NotificationActionEvent, NotificationButton};
 use mqtt_protocol::{apply_category, is_fresh_request_id, mqtt_device, mqtt_origin};
 #[cfg(target_os = "macos")]
 pub(crate) use network_info::request_macos_location_if_needed;
@@ -45,6 +46,7 @@ use self::{
     network::{Network, start_network},
     network_info::NetworkSensor,
     playback::Playback,
+    plugin_mqtt::PluginMqtt,
     power::Power,
     system::System,
 };
@@ -277,6 +279,13 @@ pub enum Message {
     NetworkInfo(network_info::NetworkSnapshot),
     InboundNotification(InboundNotification),
     NotificationAction(NotificationActionEvent),
+    PluginHaRegister(
+        crate::plugins::protocol::PluginId,
+        Vec<crate::plugins::protocol::HaEntitySpec>,
+    ),
+    PluginHaState(crate::plugins::protocol::PluginId, String, String),
+    PluginHaRemove(crate::plugins::protocol::PluginId),
+    PluginSyncLifecycle(Vec<(crate::plugins::protocol::PluginId, String, bool, bool)>),
     RefreshAudio,
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     CameraChanged,
@@ -341,6 +350,7 @@ struct Turn {
     focus_event: Option<DoorFocus>,
     inbound_notification: Option<InboundNotification>,
     remote_action: Option<RemoteActionEvent>,
+    plugin_ha_command: Option<(crate::plugins::protocol::PluginId, String, String)>,
     local: Option<Command>,
     enable_authorized: bool,
     session_event: Option<&'static str>,
@@ -361,6 +371,7 @@ struct Agent<'a> {
     network_sensor: NetworkSensor,
     inbound_notify: InboundNotify,
     custom_commands: CustomCommands,
+    plugin_mqtt: PluginMqtt,
     read_camera: Box<dyn FnMut() -> audio::Capture>,
     camera: audio::Capture,
     #[cfg(not(target_os = "linux"))]
@@ -426,6 +437,7 @@ impl<'a> Agent<'a> {
         let network_sensor = NetworkSensor::new(&topics.base);
         let inbound_notify = InboundNotify::new(&topics.base);
         let custom_commands = CustomCommands::new(&topics.base);
+        let plugin_mqtt = PluginMqtt::new(&topics.base);
         let read_camera: Box<dyn FnMut() -> audio::Capture> = Box::new(camera::monitor(tx.clone()));
         let usage = media_usage::Sensor::new(&topics.base);
         let power = Power::new(&topics.base);
@@ -458,6 +470,7 @@ impl<'a> Agent<'a> {
             network_sensor,
             inbound_notify,
             custom_commands,
+            plugin_mqtt,
             read_camera,
             camera: audio::Capture::default(),
             #[cfg(not(target_os = "linux"))]
@@ -569,6 +582,7 @@ impl<'a> Agent<'a> {
         switch_focus: &mut impl FnMut(DoorFocus),
         notify: &mut impl FnMut(InboundNotification),
         on_remote_action: &mut impl FnMut(RemoteActionEvent),
+        on_plugin_ha_command: &mut impl FnMut(crate::plugins::protocol::PluginId, String, String),
     ) -> Result<bool> {
         let mut turn = Turn {
             read_audio: is_due(self.next_audio, now),
@@ -707,6 +721,9 @@ impl<'a> Agent<'a> {
         if let Some(remote) = turn.remote_action {
             on_remote_action(remote);
         }
+        if let Some((plugin_id, entity_id, payload)) = turn.plugin_ha_command {
+            on_plugin_ha_command(plugin_id, entity_id, payload);
+        }
         if !self.suspended {
             let client = self.broker.subscribed().then_some(&self.network.client);
             if let Some(remote) = self
@@ -764,6 +781,7 @@ impl<'a> Agent<'a> {
                 self.playback.subscribed = false;
                 self.inbound_notify.subscribed = false;
                 self.custom_commands.subscribed = false;
+                self.plugin_mqtt.subscribed = false;
                 self.last_report = None;
                 self.mqtt_deadlines.publish_state = None;
                 self.mqtt_deadlines.subscribe = now;
@@ -1083,6 +1101,42 @@ impl<'a> Agent<'a> {
                 self.inbound_notify
                     .publish_action(&self.network.client, self.path, &event);
             }
+            Ok(Message::PluginHaRegister(plugin_id, entities)) => {
+                let client = self.broker.subscribed().then_some(&self.network.client);
+                self.plugin_mqtt.register(
+                    plugin_id,
+                    entities,
+                    client,
+                    &self.cfg,
+                    &self.topics.availability,
+                    self.path,
+                );
+            }
+            Ok(Message::PluginHaState(plugin_id, entity_id, state)) => {
+                let client = self.broker.subscribed().then_some(&self.network.client);
+                self.plugin_mqtt
+                    .update_state(&plugin_id, &entity_id, state, client, self.path);
+            }
+            Ok(Message::PluginHaRemove(plugin_id)) => {
+                let client = self.broker.subscribed().then_some(&self.network.client);
+                self.plugin_mqtt.remove_plugin(
+                    &plugin_id,
+                    client,
+                    &self.cfg,
+                    &self.topics.availability,
+                    self.path,
+                );
+            }
+            Ok(Message::PluginSyncLifecycle(plugins)) => {
+                let client = self.broker.subscribed().then_some(&self.network.client);
+                self.plugin_mqtt.sync_lifecycle(
+                    plugins,
+                    client,
+                    &self.cfg,
+                    &self.topics.availability,
+                    self.path,
+                );
+            }
             Ok(Message::Local(Command::CancelShutdown)) => {
                 let client = self.broker.subscribed().then_some(&self.network.client);
                 if self
@@ -1133,7 +1187,8 @@ impl<'a> Agent<'a> {
         let playback_index = power_index + usize::from(with_power);
         let notify_index = playback_index + usize::from(with_playback);
         let commands_index = notify_index + usize::from(with_notify);
-        let total = commands_index + usize::from(with_commands);
+        let plugins_index = commands_index + usize::from(with_commands);
+        let total = plugins_index + 1;
         let codes = ack.return_codes.as_slice();
         let complete = codes.len() == total;
         self.power.subscribed = complete
@@ -1146,6 +1201,8 @@ impl<'a> Agent<'a> {
         self.custom_commands.subscribed = complete
             && with_commands
             && codes[commands_index] == SubscribeReasonCode::Success(QoS::AtMostOnce);
+        self.plugin_mqtt.subscribed =
+            complete && codes[plugins_index] == SubscribeReasonCode::Success(QoS::AtMostOnce);
         let required = if complete {
             &codes[..required_count]
         } else {
@@ -1173,6 +1230,12 @@ impl<'a> Agent<'a> {
             log(
                 self.path,
                 "MQTT broker rejected the custom commands topic; check topic permissions",
+            );
+        }
+        if !self.plugin_mqtt.subscribed {
+            log(
+                self.path,
+                "MQTT broker rejected the plugin commands topic; check topic permissions",
             );
         }
         let subscriptions =
@@ -1302,6 +1365,11 @@ impl<'a> Agent<'a> {
                 self.generation,
                 &self.tx,
             );
+        } else if self.broker.subscribed()
+            && !self.suspended
+            && let Some(cmd) = self.plugin_mqtt.parse_command(p)
+        {
+            turn.plugin_ha_command = Some(cmd);
         }
     }
 
@@ -1440,7 +1508,11 @@ impl<'a> Agent<'a> {
             )
             .chain(CustomCommands::enabled(&self.cfg).then(|| {
                 SubscribeFilter::new(self.custom_commands.command_topic.clone(), QoS::AtMostOnce)
-            }));
+            }))
+            .chain(std::iter::once(SubscribeFilter::new(
+                self.plugin_mqtt.command_wildcard.clone(),
+                QoS::AtMostOnce,
+            )));
         match self.network.client.try_subscribe_many(filters) {
             Ok(()) => {
                 self.logs.subscription.recovered();
@@ -1506,6 +1578,11 @@ impl<'a> Agent<'a> {
                 &self.topics.availability,
             )?;
             self.custom_commands.discover(
+                &self.network.client,
+                &self.cfg,
+                &self.topics.availability,
+            )?;
+            self.plugin_mqtt.discover(
                 &self.network.client,
                 &self.cfg,
                 &self.topics.availability,
@@ -2133,6 +2210,7 @@ impl<'a> Agent<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     path: &Path,
     rx: mpsc::Receiver<Message>,
@@ -2141,6 +2219,7 @@ pub fn run(
     mut switch_focus: impl FnMut(DoorFocus),
     mut notify: impl FnMut(InboundNotification),
     mut on_remote_action: impl FnMut(RemoteActionEvent),
+    mut on_plugin_ha_command: impl FnMut(crate::plugins::protocol::PluginId, String, String),
 ) -> Result<()> {
     let mut agent = Agent::new(path, tx)?;
     loop {
@@ -2156,6 +2235,7 @@ pub fn run(
             &mut switch_focus,
             &mut notify,
             &mut on_remote_action,
+            &mut on_plugin_ha_command,
         )? {
             return agent.shutdown(&rx);
         }
@@ -2510,6 +2590,7 @@ mod tests {
                 |_| {},
                 |_| {},
                 |_| {},
+                |_, _, _| {},
             )
             .unwrap_err();
             assert!(error.is::<StartupStateError>());
@@ -2544,6 +2625,7 @@ mod tests {
                 |_| {},
                 |_| {},
                 |_| {},
+                |_, _, _| {},
             )?;
             let after: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
             assert_eq!(after["locked"], true);

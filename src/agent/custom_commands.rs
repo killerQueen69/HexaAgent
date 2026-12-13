@@ -296,7 +296,7 @@ fn run_program(
     }
 }
 
-fn open_url(raw: &str) -> Result<()> {
+pub(crate) fn open_url(raw: &str) -> Result<()> {
     let parsed = url::Url::parse(raw).context("Invalid URL")?;
     ensure!(
         matches!(parsed.scheme(), "http" | "https"),

@@ -2,15 +2,21 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     const ICON: &str = "assets/hexa-icon.ico";
+    const UI_PROBE: &str = "src/desktop/ui_probe.rs";
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ICON}");
+    println!("cargo:rerun-if-changed={UI_PROBE}");
+    println!("cargo:rustc-check-cfg=cfg(has_ui_probe)");
+    let manifest = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("Cargo must set CARGO_MANIFEST_DIR"),
+    );
+    if manifest.join(UI_PROBE).is_file() {
+        println!("cargo:rustc-cfg=has_ui_probe");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let manifest = PathBuf::from(
-        env::var_os("CARGO_MANIFEST_DIR").expect("Cargo must set CARGO_MANIFEST_DIR"),
-    );
     let icon = manifest.join(ICON);
     assert!(icon.is_file(), "Windows icon missing: {}", icon.display());
 

@@ -60,9 +60,15 @@ cat > "$contents/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
+<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>HexaAgent connects to Home Assistant and your MQTT broker on the local network.</string>
 <key>NSLocationUsageDescription</key><string>HexaAgent uses Location Services only to read your connected Wi-Fi network name (SSID) for Home Assistant.</string>
 <key>NSAppleEventsUsageDescription</key><string>HexaAgent uses Apple Events for Home Assistant power controls and Now Playing media info.</string>
+<key>NSDesktopFolderUsageDescription</key><string>HexaAgent accesses your Desktop folder to watch and organize files with HexaFlow rules.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>HexaAgent accesses your Documents folder to watch and organize files with HexaFlow rules.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>HexaAgent accesses your Downloads folder to watch and organize files with HexaFlow rules.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>HexaAgent accesses removable volumes to watch and organize files with HexaFlow rules.</string>
+<key>NSNetworkVolumesUsageDescription</key><string>HexaAgent accesses network volumes to watch and organize files with HexaFlow rules.</string>
 </dict></plist>
 PLIST
 

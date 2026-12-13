@@ -318,6 +318,16 @@ pub(crate) fn media_http_client() -> Result<ureq::Agent> {
     )
 }
 
+pub(crate) fn download_http_client() -> Result<ureq::Agent> {
+    build_http_client(
+        ureq::AgentBuilder::new()
+            .redirects(5)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(IO_TIMEOUT),
+    )
+}
+
 fn client() -> Result<ureq::Agent> {
     build_http_client(
         ureq::AgentBuilder::new()

@@ -1,5 +1,7 @@
 //! MQTT connection worker and bounded event delivery to the agent.
-use super::{HA_STATUS, Message, MqttStatus, Q, custom_commands, inbound_notify, playback};
+use super::{
+    HA_STATUS, Message, MqttStatus, Q, custom_commands, inbound_notify, playback, plugin_mqtt,
+};
 use crate::{
     logging::{RetryLog, log},
     mqtt_config::Config,
@@ -194,6 +196,7 @@ pub(super) fn start_network(
         .then(|| format!("hexa-agent/{}/notify/send", cfg.node));
     let commands_topic = custom_commands::CustomCommands::enabled(cfg)
         .then(|| format!("hexa-agent/{}/commands/set", cfg.node));
+    let plugin_prefix = format!("hexa-agent/{}/plugin/", cfg.node);
     let power_topic = power_topic.map(str::to_owned);
     network.worker = Some(thread::spawn(move || {
         let exit_notice = ExitNotice { generation, tx };
@@ -268,6 +271,13 @@ pub(super) fn start_network(
                                     .is_some_and(|cmds| topic == cmds.as_bytes()) =>
                             {
                                 !p.retain && p.payload.len() <= custom_commands::MAX_PAYLOAD_BYTES
+                            }
+                            topic
+                                if topic.starts_with(plugin_prefix.as_bytes())
+                                    && topic.ends_with(b"/set") =>
+                            {
+                                !p.retain
+                                    && p.payload.len() <= plugin_mqtt::MAX_COMMAND_PAYLOAD_BYTES
                             }
                             _ => false,
                         },
@@ -464,6 +474,17 @@ mod tests {
             receive()?,
             Message::Mqtt(42, Event::Incoming(Incoming::Publish(message)))
                 if message.topic == power_topic && !message.retain
+        ));
+        let plugin_topic = format!("hexa-agent/{}/plugin/hexaflow/rules_active/set", cfg.node);
+        let mut plugin_pub = vec![0x30, (2 + plugin_topic.len() + 3) as u8];
+        plugin_pub.extend_from_slice(&(plugin_topic.len() as u16).to_be_bytes());
+        plugin_pub.extend_from_slice(plugin_topic.as_bytes());
+        plugin_pub.extend_from_slice(b"OFF");
+        broker.write_all(&plugin_pub)?;
+        assert!(matches!(
+            receive()?,
+            Message::Mqtt(42, Event::Incoming(Incoming::Publish(message)))
+                if message.topic == plugin_topic && message.payload.as_ref() == b"OFF"
         ));
         network.stop();
         let (header, body) = read_packet(&mut broker)?;

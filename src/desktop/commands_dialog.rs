@@ -13,7 +13,6 @@ use std::{num::NonZeroU32, path::PathBuf, rc::Rc, time::Instant};
 use tao::{
     dpi::LogicalSize,
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::EventLoopWindowTarget,
     keyboard::{KeyCode, ModifiersState},
     window::{CursorIcon, Window},
 };
@@ -305,7 +304,6 @@ struct Button {
 
 pub(super) struct Dialog {
     pub window: Rc<Window>,
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     canvas: Canvas,
     canvas_height: u32,
     cfg: Config,
@@ -332,12 +330,13 @@ pub(super) struct Dialog {
 }
 
 impl Dialog {
-    pub fn new_edit<T: 'static>(
-        target: &EventLoopWindowTarget<T>,
+    pub fn new_edit(
+        window: Rc<Window>,
         cfg: Config,
         edit_index: Option<usize>,
         theme_mode: ThemeMode,
-    ) -> Result<Self> {
+        focused: bool,
+    ) -> Self {
         let draft = match edit_index.and_then(|i| cfg.custom_commands.get(i).map(|c| (i, c))) {
             Some((i, cmd)) => Draft::from_command(i, cmd),
             None => Draft::new_empty(),
@@ -365,18 +364,11 @@ impl Dialog {
             message_tone: MessageTone::Muted,
         };
         let height = initial_layout.height();
-        let builder = super::dialog_canvas::dialog_window(title, W, height, theme_mode);
-        let window = Rc::new(builder.build(target)?);
-        super::dialog_canvas::center_window(&window);
-        let context = softbuffer::Context::new(window.clone())
-            .map_err(|e| anyhow!("Commands display: {e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone())
-            .map_err(|e| anyhow!("Commands surface: {e}"))?;
         let mut canvas = Canvas::new(W, height, palette::BACKGROUND);
         canvas.set_theme(theme_mode.resolve(window.theme()));
-        let dialog = Self {
+        super::dialog_canvas::configure_window(&window, title, W, height);
+        Self {
             window,
-            surface,
             canvas,
             canvas_height: height,
             cfg,
@@ -388,7 +380,7 @@ impl Dialog {
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::empty(),
             editor,
-            window_focused: true,
+            window_focused: focused,
             blink: CaretBlink::default(),
             testing: None,
             saving: false,
@@ -400,18 +392,15 @@ impl Dialog {
             message_tone: MessageTone::Muted,
             theme_mode,
             single_edit: true,
-        };
-        dialog.window.set_always_on_top(true);
-        dialog.show();
-        Ok(dialog)
+        }
     }
 
     pub fn is_single_edit(&self) -> bool {
         self.single_edit
     }
 
-    pub fn show(&self) {
-        super::dialog_canvas::focus_window(&self.window);
+    pub fn has_test_request(&self, request: u64) -> bool {
+        self.testing == Some(request)
     }
 
     pub(super) fn caret_deadline(&mut self, now: Instant) -> Option<Instant> {
@@ -917,7 +906,10 @@ impl Dialog {
         None
     }
 
-    pub fn draw(&mut self) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        surface: &mut softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    ) -> Result<()> {
         self.sync_layout();
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
@@ -941,8 +933,8 @@ impl Dialog {
         self.hit_boxes.clear();
         self.hit_boxes
             .extend(buttons.iter().map(|b| (b.bounds, b.control)));
-        self.surface.resize(w, h).map_err(|e| anyhow!("{e}"))?;
-        let mut buffer = self.surface.buffer_mut().map_err(|e| anyhow!("{e}"))?;
+        surface.resize(w, h).map_err(|e| anyhow!("{e}"))?;
+        let mut buffer = surface.buffer_mut().map_err(|e| anyhow!("{e}"))?;
         layout.paint_buttons(
             &buttons,
             &mut self.canvas,

@@ -1,8 +1,10 @@
 mod layout;
+mod plugin_page;
 mod render;
 mod rows;
 
 use layout::{Button, buttons_for};
+pub use plugin_page::PluginUiAction;
 use render::{PaintInput, paint};
 pub use rows::notification_summary;
 
@@ -16,11 +18,16 @@ use super::notifications::{NotificationCategory, NotificationPreferences};
 use crate::{
     agent::{MqttStatus, Status},
     mqtt_config::{CustomCommand, ExposurePreset},
+    plugins::{
+        PluginSnapshot,
+        catalog::CatalogPlugin,
+        protocol::{HostMessage, PluginId},
+    },
     privacy::MicState,
     shortcut_config::HaBinding,
 };
 use anyhow::{Result, anyhow};
-use std::{borrow::Cow, num::NonZeroU32, rc::Rc};
+use std::{borrow::Cow, collections::VecDeque, num::NonZeroU32, rc::Rc};
 use tao::{
     dpi::LogicalSize,
     event::{ElementState, WindowEvent},
@@ -58,7 +65,7 @@ const TRAY_TAB_LABEL: &str = if cfg!(target_os = "macos") {
     "System tray"
 };
 
-const TABS: [(Page, &str); 7] = [
+const TABS: [(Page, &str); 8] = [
     (Page::Network, "Connections"),
     (Page::Exposure { presets: false }, "HA Entities"),
     (Page::Commands, "Commands"),
@@ -66,7 +73,13 @@ const TABS: [(Page, &str); 7] = [
     (Page::Shortcuts, "Shortcuts"),
     (Page::Tray, TRAY_TAB_LABEL),
     (Page::Permissions, "Permissions"),
+    (Page::Plugins, "Plugins"),
 ];
+
+const PLUGIN_PAGE_MIN_HEIGHT: u32 = 460;
+const PLUGIN_PAGE_MAX_HEIGHT: u32 = 860;
+const PLUGIN_VIEWPORT_TOP: u32 = ROW_TOP_SETTINGS + 46;
+const PLUGIN_VIEWPORT_BOTTOM_PAD: u32 = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -86,6 +99,8 @@ pub enum Page {
     Microphone,
     Tray,
     Notifications,
+    Plugins,
+    Plugin(usize),
     FocusTargets {
         setup: bool,
         kind: Kind,
@@ -136,7 +151,7 @@ impl Page {
         match self {
             Self::Notifications => 52,
             Self::Tray | Self::FocusTargets { .. } => 56,
-            Self::Commands => 64,
+            Self::Commands | Self::Plugins => 64,
             Self::Shortcuts => 62,
             Self::Exposure { .. }
             | Self::SetupExposure { .. }
@@ -153,6 +168,8 @@ impl Page {
                 (Self::Exposure { .. }, Self::Exposure { .. })
                     | (Self::Notifications, Self::Permissions)
                     | (Self::Permissions, Self::Notifications)
+                    | (Self::Plugin(_), Self::Plugins)
+                    | (Self::Plugins, Self::Plugin(_))
             )
     }
 }
@@ -203,6 +220,7 @@ pub enum Action {
     CommandsPage(usize),
     ApplyPreset(ExposurePreset),
     ShowTrayItem(TrayItem, bool),
+    ShowPluginTray(usize, bool),
     EditMqtt,
     EditPower,
     RetryMqtt,
@@ -212,6 +230,14 @@ pub enum Action {
     MediaPermissionSettings,
     #[cfg(target_os = "macos")]
     AutomationSettings,
+    SetPluginEnabled(usize, bool),
+    RestartPlugin(usize),
+    UninstallPlugin(usize),
+    InstallCatalogPlugin(usize),
+    RefreshPluginCatalog,
+    RescanPlugins,
+    OpenPluginsFolder,
+    PluginUiEvent,
 }
 
 impl Action {
@@ -219,12 +245,14 @@ impl Action {
         self == other
             || match (self, other) {
                 (Self::ShowTrayItem(item, _), Self::ShowTrayItem(other, _)) => item == other,
+                (Self::ShowPluginTray(i, _), Self::ShowPluginTray(j, _)) => i == j,
                 (
                     Self::SetNotificationCategory(cat, _),
                     Self::SetNotificationCategory(other, _),
                 ) => cat == other,
                 (Self::SetCommandExposed(i, _), Self::SetCommandExposed(j, _))
-                | (Self::SetHaShortcutNotify(i, _), Self::SetHaShortcutNotify(j, _)) => i == j,
+                | (Self::SetHaShortcutNotify(i, _), Self::SetHaShortcutNotify(j, _))
+                | (Self::SetPluginEnabled(i, _), Self::SetPluginEnabled(j, _)) => i == j,
                 (Self::SetDarkMode(_), Self::SetDarkMode(_))
                 | (Self::SetDoorProtection(_), Self::SetDoorProtection(_))
                 | (Self::SetMicrophone(_), Self::SetMicrophone(_))
@@ -291,6 +319,10 @@ pub struct View {
     #[cfg(target_os = "macos")]
     pub automation_permission: Option<bool>,
     pub ha_feedback: String,
+    pub plugins: Vec<PluginSnapshot>,
+    pub plugin_catalog: Option<Result<Vec<CatalogPlugin>, String>>,
+    pub installing_plugin: Option<PluginId>,
+    pub confirm_uninstall_plugin: Option<usize>,
 }
 
 #[derive(Default)]
@@ -329,6 +361,17 @@ impl View {
     }
 
     fn height(&self, page: Page) -> u32 {
+        if let Page::Plugin(idx) = page {
+            let doc = self.plugins.get(idx).and_then(|p| p.ui.as_ref());
+            let content_h = doc.map_or(84, |d| plugin_page::measure_doc_height(d, RIGHT - LEFT));
+            let top = if doc.is_some_and(|d| d.hide_host_header) {
+                ROW_TOP_SETTINGS
+            } else {
+                PLUGIN_VIEWPORT_TOP
+            };
+            let desired = top + content_h + PLUGIN_VIEWPORT_BOTTOM_PAD + FOOTER_HEIGHT;
+            return desired.clamp(PLUGIN_PAGE_MIN_HEIGHT, PLUGIN_PAGE_MAX_HEIGHT);
+        }
         let end = self.rows_end(page);
         let footer = if page == Page::Welcome {
             end + WELCOME_HELP_GAP + 2 * WELCOME_HELP_LINE_HEIGHT + 24
@@ -386,7 +429,7 @@ struct Row<'a> {
     title: Cow<'a, str>,
     detail: [Cow<'a, str>; 2],
     detail_tone: MessageTone,
-    status: Option<(&'static str, BadgeTone)>,
+    status: Option<(Cow<'a, str>, BadgeTone)>,
     buttons: Buttons,
 }
 
@@ -402,7 +445,7 @@ impl<'a> Row<'a> {
             title: Cow::Borrowed(title),
             detail: [Cow::Borrowed(detail[0]), Cow::Borrowed(detail[1])],
             detail_tone,
-            status,
+            status: status.map(|(s, t)| (Cow::Borrowed(s), t)),
             buttons,
         }
     }
@@ -429,12 +472,15 @@ pub struct Dialog {
     theme_mode: ThemeMode,
     system_theme: Theme,
     focus: Action,
+    focused: bool,
     hovered: Option<Action>,
     pressed: Option<Action>,
     hit_boxes: Vec<([u32; 4], Action)>,
     cursor: (f64, f64),
     modifiers: ModifiersState,
     feedback: String,
+    plugin_ui: plugin_page::PluginPageState,
+    pending_plugin_actions: VecDeque<PluginUiAction>,
 }
 
 impl Dialog {
@@ -479,12 +525,15 @@ impl Dialog {
             } else {
                 Action::Navigate(page)
             },
+            focused: true,
             hovered: None,
             pressed: None,
             hit_boxes: Vec::with_capacity(24),
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::empty(),
             feedback: String::new(),
+            plugin_ui: plugin_page::PluginPageState::default(),
+            pending_plugin_actions: VecDeque::new(),
         };
         dialog.show();
         Ok(dialog)
@@ -499,12 +548,62 @@ impl Dialog {
         self.window.request_redraw();
     }
 
+    fn title(&self) -> &'static str {
+        if self.page.onboarding() {
+            "Welcome to HexaAgent"
+        } else {
+            "HexaAgent Settings"
+        }
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn on_focus_changed(&mut self, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            self.modifiers = ModifiersState::empty();
+            self.pressed = None;
+        }
+    }
+
+    pub fn on_theme_changed(&mut self, theme: Theme) {
+        if self.theme_mode == ThemeMode::System {
+            self.system_theme = theme;
+        }
+        let resolved = self.theme_mode.resolve(self.system_theme);
+        self.canvas.set_theme(resolved);
+        self.view.dark_mode = resolved == Theme::Dark;
+    }
+
+    pub fn surface_mut(&mut self) -> &mut softbuffer::Surface<Rc<Window>, Rc<Window>> {
+        &mut self.surface
+    }
+
+    pub fn restore_window(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+        self.modifiers = ModifiersState::empty();
+        self.plugin_ui.hovered = None;
+        self.plugin_ui.pressed = None;
+        let height = self.target_height();
+        if height != self.height {
+            self.height = height;
+            let pal = self.canvas.palette();
+            self.canvas = Canvas::new(W, height, pal.background);
+            self.canvas.set_palette(pal);
+        }
+        super::dialog_canvas::configure_window(&self.window, self.title(), W, self.height);
+    }
+
     pub fn show(&self) {
         super::dialog_canvas::focus_window(&self.window);
     }
 
     pub fn navigate(&mut self, page: Page) {
         let _ = self.activate(Action::Navigate(page));
+        self.window.set_title(self.title());
         self.show();
     }
 
@@ -556,6 +655,29 @@ impl Dialog {
         self.window.request_redraw();
     }
 
+    pub fn take_plugin_action(&mut self) -> Option<PluginUiAction> {
+        self.pending_plugin_actions.pop_front()
+    }
+
+    pub fn update_plugins(&mut self, plugins: Vec<PluginSnapshot>, active: bool) {
+        self.view.plugins = plugins;
+        self.view.confirm_uninstall_plugin = None;
+        if let Page::Plugin(idx) = self.page {
+            if let Some(snap) = self.view.plugins.get(idx) {
+                self.plugin_ui.prune_stale_doc_state(snap.ui.as_ref());
+            } else {
+                self.page = Page::Plugins;
+                self.plugin_ui.sync_plugin(None);
+            }
+        }
+        if active {
+            if matches!(self.page, Page::Plugin(_) | Page::Plugins) {
+                self.resize_to_content();
+            }
+            self.window.request_redraw();
+        }
+    }
+
     fn buttons(&self) -> Vec<Button> {
         buttons_for(&self.view, self.page, self.height)
     }
@@ -567,6 +689,9 @@ impl Dialog {
         if !matches!(action, Action::RemoveHaShortcut(_)) {
             self.view.confirm_remove_shortcut = None;
         }
+        if !matches!(action, Action::UninstallPlugin(_)) {
+            self.view.confirm_uninstall_plugin = None;
+        }
         match action {
             Action::Navigate(page) => {
                 if matches!(self.page, Page::FocusTargets { .. })
@@ -575,6 +700,12 @@ impl Dialog {
                     self.view.focus_targets = None;
                 }
                 self.page = page;
+                if let Page::Plugin(idx) = page {
+                    let id = self.view.plugins.get(idx).map(|p| &p.id);
+                    self.plugin_ui.sync_plugin(id);
+                } else {
+                    self.plugin_ui.sync_plugin(None);
+                }
                 self.resize_to_content();
                 self.feedback.clear();
                 self.focus = match page {
@@ -588,6 +719,9 @@ impl Dialog {
                     _ => action,
                 };
                 self.window.request_redraw();
+                if page == Page::Plugins && self.view.plugin_catalog.is_none() {
+                    return Some(Action::RefreshPluginCatalog);
+                }
                 None
             }
             Action::CommandsPage(offset) => {
@@ -634,6 +768,22 @@ impl Dialog {
                     Some(Action::RemoveHaShortcut(index))
                 }
             }
+            Action::UninstallPlugin(index) => {
+                if self.view.confirm_uninstall_plugin != Some(index) {
+                    self.view.confirm_uninstall_plugin = Some(index);
+                    let name = self
+                        .view
+                        .plugins
+                        .get(index)
+                        .map_or("this plugin", |p| p.name.as_str());
+                    self.feedback = format!("Click Confirm uninstall again to remove '{name}'.");
+                    self.window.request_redraw();
+                    None
+                } else {
+                    self.view.confirm_uninstall_plugin = None;
+                    Some(Action::UninstallPlugin(index))
+                }
+            }
             _ => Some(action),
         }
     }
@@ -651,35 +801,89 @@ impl Dialog {
         match event {
             CloseRequested => return Some(Action::Close),
             ThemeChanged(theme) => {
-                if self.theme_mode == ThemeMode::System {
-                    self.system_theme = theme;
-                }
-                let resolved = self.theme_mode.resolve(self.system_theme);
-                self.canvas.set_theme(resolved);
-                self.view.dark_mode = resolved == Theme::Dark;
+                self.on_theme_changed(theme);
                 self.window.request_redraw();
             }
-            Focused(false) => {
-                self.modifiers = ModifiersState::empty();
-                self.pressed = None;
-            }
+            Focused(focused) => self.on_focus_changed(focused),
             ModifiersChanged(modifiers) => self.modifiers = modifiers,
             CursorLeft { .. } => {
-                if self.hovered.take().is_some() || self.pressed.take().is_some() {
+                let mut changed = self.hovered.take().is_some() || self.pressed.take().is_some();
+                changed |= self.plugin_ui.hovered.take().is_some()
+                    || self.plugin_ui.pressed.take().is_some();
+                if changed {
                     self.window.set_cursor_icon(CursorIcon::Default);
                     self.window.request_redraw();
                 }
             }
             CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
-                let next = self.hit_action();
-                if next != self.hovered {
+                let (lx, ly) =
+                    logical_cursor(self.cursor, self.window.inner_size(), W, self.height);
+                let next_plugin = if matches!(self.page, Page::Plugin(_)) {
+                    self.plugin_ui.hit_at(lx, ly)
+                } else {
+                    None
+                };
+                let next = if next_plugin.is_some() {
+                    None
+                } else {
+                    self.hit_action()
+                };
+                if next != self.hovered || next_plugin != self.plugin_ui.hovered {
                     self.hovered = next;
-                    self.window.set_cursor_icon(if next.is_some() {
-                        CursorIcon::Hand
-                    } else {
-                        CursorIcon::Default
-                    });
+                    self.plugin_ui.hovered = next_plugin;
+                    self.window.set_cursor_icon(
+                        if next.is_some() || self.plugin_ui.hovered.is_some() {
+                            CursorIcon::Hand
+                        } else {
+                            CursorIcon::Default
+                        },
+                    );
+                    self.window.request_redraw();
+                }
+            }
+            MouseWheel { delta, .. } if matches!(self.page, Page::Plugin(_)) => {
+                if self.plugin_ui.on_wheel(delta) {
+                    self.window.request_redraw();
+                }
+            }
+            HoveredFile(_) if matches!(self.page, Page::Plugin(_)) => {
+                if !self.plugin_ui.hovered_files {
+                    self.plugin_ui.hovered_files = true;
+                    self.window.request_redraw();
+                }
+            }
+            HoveredFileCancelled if matches!(self.page, Page::Plugin(_)) => {
+                if self.plugin_ui.hovered_files {
+                    self.plugin_ui.hovered_files = false;
+                    self.window.request_redraw();
+                }
+            }
+            DroppedFile(path) => {
+                self.plugin_ui.hovered_files = false;
+                if let Page::Plugin(idx) = self.page
+                    && let Some(plugin) = self.view.plugins.get(idx)
+                {
+                    self.pending_plugin_actions.push_back(PluginUiAction::Send(
+                        plugin.id.clone(),
+                        HostMessage::Drop {
+                            paths: vec![path.to_string_lossy().into_owned()],
+                        },
+                    ));
+                    self.window.request_redraw();
+                    return Some(Action::PluginUiEvent);
+                }
+                self.window.request_redraw();
+            }
+            MouseInput {
+                state: ElementState::Pressed,
+                button: tao::event::MouseButton::Right,
+                ..
+            } if matches!(self.page, Page::Plugin(_)) => {
+                let (lx, ly) =
+                    logical_cursor(self.cursor, self.window.inner_size(), W, self.height);
+                if self.plugin_ui.open_context_at(lx, ly) {
+                    self.pressed = None;
                     self.window.request_redraw();
                 }
             }
@@ -688,9 +892,62 @@ impl Dialog {
                 button: tao::event::MouseButton::Left,
                 ..
             } => {
-                self.pressed = self.hit_action();
-                if self.pressed.is_some() {
+                let (lx, ly) =
+                    logical_cursor(self.cursor, self.window.inner_size(), W, self.height);
+                #[cfg(target_os = "macos")]
+                if matches!(self.page, Page::Plugin(_))
+                    && self.modifiers.control_key()
+                    && self.plugin_ui.open_context_at(lx, ly)
+                {
+                    self.pressed = None;
                     self.window.request_redraw();
+                    return None;
+                }
+                if matches!(self.page, Page::Plugin(_))
+                    && self.plugin_ui.open_context_menu.is_some()
+                {
+                    let inside = self
+                        .plugin_ui
+                        .context_menu_bounds
+                        .is_some_and(|b| hit_test(b, lx, ly));
+                    if !inside {
+                        self.plugin_ui.open_context_menu = None;
+                        self.plugin_ui.context_menu_bounds = None;
+                        self.plugin_ui.pressed = None;
+                        self.pressed = None;
+                        self.window.request_redraw();
+                        return None;
+                    }
+                }
+                if matches!(self.page, Page::Plugin(_)) && self.plugin_ui.open_select.is_some() {
+                    let hit = self.plugin_ui.hit_at(lx, ly);
+                    if !matches!(
+                        hit,
+                        Some(
+                            plugin_page::Target::SelectOption { .. }
+                                | plugin_page::Target::SelectToggle { .. }
+                        )
+                    ) {
+                        self.plugin_ui.open_select = None;
+                        self.plugin_ui.pressed = None;
+                        self.pressed = None;
+                        self.window.request_redraw();
+                        return None;
+                    }
+                }
+                if matches!(self.page, Page::Plugin(_))
+                    && let Some(target) = self.plugin_ui.hit_at(lx, ly)
+                {
+                    self.plugin_ui.pressed = Some(target);
+                    self.pressed = None;
+                    self.window.request_redraw();
+                } else {
+                    self.plugin_ui.pressed = None;
+                    self.plugin_ui.focused_input = None;
+                    self.pressed = self.hit_action();
+                    if self.pressed.is_some() {
+                        self.window.request_redraw();
+                    }
                 }
             }
             MouseInput {
@@ -699,11 +956,42 @@ impl Dialog {
                 ..
             } => {
                 let was_pressed = self.pressed.take();
-                if let Some(action) = self.hit_action() {
+                let was_plugin = self.plugin_ui.pressed.take();
+                let (lx, ly) =
+                    logical_cursor(self.cursor, self.window.inner_size(), W, self.height);
+                if let Page::Plugin(idx) = self.page
+                    && let Some(pressed_target) = was_plugin.as_ref()
+                    && let Some(target) = self.plugin_ui.hit_at(lx, ly)
+                    && *pressed_target == target
+                    && let Some(plugin) = self.view.plugins.get(idx)
+                {
+                    let skip_flush = matches!(
+                        &target,
+                        plugin_page::Target::InputBox { id, .. }
+                        | plugin_page::Target::InputSubmit(id)
+                            if self.plugin_ui.focused_input.as_deref() == Some(id.as_str())
+                    );
+                    if !skip_flush && let Some(flushed) = self.plugin_ui.flush_dirty_input(plugin) {
+                        self.pending_plugin_actions.push_back(flushed);
+                    }
+                    let action = self.plugin_ui.activate(target, lx, plugin);
+                    self.window.request_redraw();
+                    if let Some(ev) = action {
+                        self.pending_plugin_actions.push_back(ev);
+                    }
+                    if !self.pending_plugin_actions.is_empty() {
+                        return Some(Action::PluginUiEvent);
+                    }
+                    return None;
+                }
+                if let Some(pressed_action) = was_pressed
+                    && let Some(action) = self.hit_action()
+                    && pressed_action == action
+                {
                     self.focus = action;
                     self.window.request_redraw();
                     return self.activate(action);
-                } else if was_pressed.is_some() {
+                } else if was_pressed.is_some() || was_plugin.is_some() {
                     self.window.request_redraw();
                 }
             }
@@ -711,7 +999,25 @@ impl Dialog {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed && !event.repeat => {
+            } if event.state == ElementState::Pressed => {
+                if let Page::Plugin(idx) = self.page
+                    && let Some(plugin) = self.view.plugins.get(idx)
+                    && let Some(res) = self.plugin_ui.handle_key(&event, self.modifiers, plugin)
+                {
+                    match res {
+                        Ok(Some(ev)) => {
+                            self.pending_plugin_actions.push_back(ev);
+                            self.window.request_redraw();
+                            return Some(Action::PluginUiEvent);
+                        }
+                        Ok(None) => self.window.request_redraw(),
+                        Err(msg) => self.feedback(msg),
+                    }
+                    return None;
+                }
+                if event.repeat {
+                    return None;
+                }
                 let buttons: Vec<_> = self.buttons().into_iter().filter(|b| !b.disabled).collect();
                 let active = buttons
                     .iter()
@@ -720,10 +1026,12 @@ impl Dialog {
                 match event.physical_key {
                     KeyCode::Escape
                         if self.view.confirm_remove_command.is_some()
-                            || self.view.confirm_remove_shortcut.is_some() =>
+                            || self.view.confirm_remove_shortcut.is_some()
+                            || self.view.confirm_uninstall_plugin.is_some() =>
                     {
                         self.view.confirm_remove_command = None;
                         self.view.confirm_remove_shortcut = None;
+                        self.view.confirm_uninstall_plugin = None;
                         self.feedback.clear();
                         self.window.request_redraw();
                     }
@@ -732,6 +1040,12 @@ impl Dialog {
                     }
                     KeyCode::Escape if self.page == Page::Notifications => {
                         let _ = self.activate(Action::Navigate(Page::Permissions));
+                    }
+                    KeyCode::Escape
+                        if matches!(self.page, Page::Plugin(idx)
+                            if !self.view.plugins.get(idx).and_then(|p| p.ui.as_ref()).is_some_and(|d| d.hide_host_header)) =>
+                    {
+                        let _ = self.activate(Action::Navigate(Page::Plugins));
                     }
                     KeyCode::Escape => return Some(Action::Close),
                     KeyCode::Tab => {
@@ -755,8 +1069,31 @@ impl Dialog {
         None
     }
 
+    fn max_plugin_window_height(&self) -> u32 {
+        let Some(monitor) = self
+            .window
+            .current_monitor()
+            .or_else(|| self.window.primary_monitor())
+        else {
+            return PLUGIN_PAGE_MAX_HEIGHT;
+        };
+        let scale = monitor.scale_factor().max(1.0);
+        let logical_h = (monitor.size().height as f64 / scale).floor() as u32;
+        logical_h
+            .saturating_sub(110)
+            .clamp(PLUGIN_PAGE_MIN_HEIGHT, PLUGIN_PAGE_MAX_HEIGHT)
+    }
+
+    fn target_height(&self) -> u32 {
+        let mut height = self.view.height(self.page);
+        if matches!(self.page, Page::Plugin(_)) {
+            height = height.min(self.max_plugin_window_height());
+        }
+        height
+    }
+
     fn resize_to_content(&mut self) {
-        let height = self.view.height(self.page);
+        let height = self.target_height();
         if height != self.height {
             self.height = height;
             let pal = self.canvas.palette();
@@ -796,11 +1133,236 @@ impl Dialog {
                 physical_w: w.get(),
                 physical_h: h.get(),
             },
+            &mut self.plugin_ui,
         );
         self.canvas.copy_scaled_to(&mut buffer, w.get(), h.get());
         self.canvas.release_pixels();
         buffer.present().map_err(|e| anyhow!("{e}"))?;
         Ok(())
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_page_name(&self) -> String {
+        match self.page {
+            Page::Welcome => "welcome".into(),
+            Page::SetupExposure { .. } => "setup_exposure".into(),
+            Page::SetupPrivacy => "setup_privacy".into(),
+            Page::Finish => "finish".into(),
+            Page::Network => "network".into(),
+            Page::Permissions => "permissions".into(),
+            Page::Exposure { .. } => "exposure".into(),
+            Page::Commands => "commands".into(),
+            Page::Shortcuts => "shortcuts".into(),
+            Page::Microphone => "microphone".into(),
+            Page::Tray => "tray".into(),
+            Page::Notifications => "notifications".into(),
+            Page::Plugins => "plugins".into(),
+            Page::Plugin(i) => format!("plugin:{i}"),
+            Page::FocusTargets { .. } => "focus_targets".into(),
+        }
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_plugin_ui_stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "page": self.probe_page_name(),
+            "height": self.height,
+            "hit_boxes_len": self.hit_boxes.len(),
+            "active_plugin": self.plugin_ui.active_plugin.as_ref().map(|p| p.as_str()),
+            "scroll": self.plugin_ui.scroll,
+            "max_scroll": self.plugin_ui.max_scroll,
+            "drafts_len": self.plugin_ui.drafts.len(),
+            "edits_len": self.plugin_ui.edits.len(),
+            "hit_targets_len": self.plugin_ui.hit_targets.len(),
+            "context_targets_len": self.plugin_ui.context_targets.len(),
+            "focused_input": self.plugin_ui.focused_input,
+            "open_select": self.plugin_ui.open_select.as_ref().map(|s| &s.id),
+            "open_context_menu": self.plugin_ui.open_context_menu.is_some(),
+        })
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_plugin_targets(&self) -> serde_json::Value {
+        let targets: Vec<_> = self
+            .plugin_ui
+            .hit_targets
+            .iter()
+            .map(|(b, t)| {
+                let (kind, id, val) = match t {
+                    plugin_page::Target::Action(id) => ("action", id.as_str(), None),
+                    plugin_page::Target::Toggle(id, v) => (
+                        "toggle",
+                        id.as_str(),
+                        Some(if *v { "true" } else { "false" }),
+                    ),
+                    plugin_page::Target::InputBox { id, .. } => ("input", id.as_str(), None),
+                    plugin_page::Target::InputSubmit(id) => ("input_submit", id.as_str(), None),
+                    plugin_page::Target::PathPick { id, .. } => ("path_pick", id.as_str(), None),
+                    plugin_page::Target::ListSelect(id, v) => {
+                        ("list_select", id.as_str(), Some(v.as_str()))
+                    }
+                    plugin_page::Target::ChecklistToggle { list_id, item_id } => {
+                        ("checklist", list_id.as_str(), Some(item_id.as_str()))
+                    }
+                    plugin_page::Target::CopyLink(u) => ("copy_link", u.as_str(), None),
+                    plugin_page::Target::OpenLink(u) => ("open_link", u.as_str(), None),
+                    plugin_page::Target::SelectToggle { id, .. } => {
+                        ("select_toggle", id.as_str(), None)
+                    }
+                    plugin_page::Target::SelectOption { id, value } => {
+                        ("select_option", id.as_str(), Some(value.as_str()))
+                    }
+                };
+                serde_json::json!({
+                    "kind": kind,
+                    "id": id,
+                    "value": val,
+                    "bounds": b,
+                    "cx": b[0] as f64 + b[2] as f64 * 0.5,
+                    "cy": b[1] as f64 + b[3] as f64 * 0.5,
+                })
+            })
+            .collect();
+        let ctx: Vec<_> = self
+            .plugin_ui
+            .context_targets
+            .iter()
+            .map(|(b, actions)| {
+                serde_json::json!({
+                    "bounds": b,
+                    "cx": b[0] as f64 + b[2] as f64 * 0.5,
+                    "cy": b[1] as f64 + b[3] as f64 * 0.5,
+                    "actions": actions.iter().map(|a| &a.id).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "targets": targets,
+            "context_targets": ctx,
+        })
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_click_logical(&mut self, lx: f64, ly: f64, right: bool) -> Option<Action> {
+        let size = self.window.inner_size();
+        let px = lx * size.width as f64 / W as f64;
+        let py = ly * size.height as f64 / self.height.max(1) as f64;
+        self.cursor = (px, py);
+        if right {
+            if matches!(self.page, Page::Plugin(_)) && self.plugin_ui.open_context_at(lx, ly) {
+                self.pressed = None;
+                let _ = self.draw();
+            }
+            return None;
+        }
+        if matches!(self.page, Page::Plugin(_)) && self.plugin_ui.open_context_menu.is_some() {
+            let inside = self
+                .plugin_ui
+                .context_menu_bounds
+                .is_some_and(|b| hit_test(b, lx, ly));
+            if !inside {
+                self.plugin_ui.open_context_menu = None;
+                self.plugin_ui.context_menu_bounds = None;
+                let _ = self.draw();
+                return None;
+            }
+        }
+        if let Page::Plugin(idx) = self.page
+            && let Some(target) = self.plugin_ui.hit_at(lx, ly)
+            && let Some(plugin) = self.view.plugins.get(idx)
+        {
+            let skip_flush = matches!(
+                &target,
+                plugin_page::Target::InputBox { id, .. } | plugin_page::Target::InputSubmit(id)
+                    if self.plugin_ui.focused_input.as_deref() == Some(id.as_str())
+            );
+            if !skip_flush && let Some(flushed) = self.plugin_ui.flush_dirty_input(plugin) {
+                self.pending_plugin_actions.push_back(flushed);
+            }
+            if let Some(ev) = self.plugin_ui.activate(target, lx, plugin) {
+                self.pending_plugin_actions.push_back(ev);
+            }
+            let _ = self.draw();
+            return (!self.pending_plugin_actions.is_empty()).then_some(Action::PluginUiEvent);
+        }
+        if let Some(action) = self.hit_action() {
+            self.focus = action;
+            let res = self.activate(action);
+            let _ = self.draw();
+            return res;
+        }
+        None
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_set_input(
+        &mut self,
+        id: &str,
+        value: &str,
+        submit: bool,
+    ) -> Result<Option<Action>, String> {
+        let Page::Plugin(idx) = self.page else {
+            return Err("not on a plugin page".into());
+        };
+        let Some(plugin) = self.view.plugins.get(idx) else {
+            return Err("plugin snapshot unavailable".into());
+        };
+        let pid = plugin.id.clone();
+        self.plugin_ui
+            .drafts
+            .insert(id.to_owned(), value.to_owned());
+        self.plugin_ui
+            .edits
+            .insert(id.to_owned(), super::dialog_canvas::TextEdit::at_end(value));
+        self.plugin_ui.focused_input = Some(id.to_owned());
+        if submit {
+            let act = self.plugin_ui.activate(
+                plugin_page::Target::InputSubmit(id.to_owned()),
+                0.0,
+                plugin,
+            );
+            if let Some(ev) = act {
+                self.pending_plugin_actions.push_back(ev);
+            } else {
+                self.pending_plugin_actions.push_back(PluginUiAction::Send(
+                    pid,
+                    HostMessage::Input {
+                        id: id.to_owned(),
+                        value: value.to_owned(),
+                    },
+                ));
+            }
+            let _ = self.draw();
+            return Ok(Some(Action::PluginUiEvent));
+        }
+        let _ = self.draw();
+        Ok(None)
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_scroll(&mut self, delta_y: f32) -> bool {
+        let changed = self
+            .plugin_ui
+            .on_wheel(tao::event::MouseScrollDelta::LineDelta(0.0, delta_y));
+        if changed {
+            let _ = self.draw();
+        }
+        changed
+    }
+
+    #[cfg(has_ui_probe)]
+    pub(crate) fn probe_drop_paths(&mut self, paths: Vec<String>) -> Option<Action> {
+        if let Page::Plugin(idx) = self.page
+            && let Some(plugin) = self.view.plugins.get(idx)
+        {
+            self.pending_plugin_actions.push_back(PluginUiAction::Send(
+                plugin.id.clone(),
+                HostMessage::Drop { paths },
+            ));
+            let _ = self.draw();
+            return Some(Action::PluginUiEvent);
+        }
+        None
     }
 }
 
@@ -906,6 +1468,10 @@ mod tests {
             #[cfg(target_os = "macos")]
             automation_permission: None,
             ha_feedback: String::new(),
+            plugins: Vec::new(),
+            plugin_catalog: None,
+            installing_plugin: None,
+            confirm_uninstall_plugin: None,
         };
         assert_eq!(view.microphone().0, "Checking your microphone...");
         view.status = Some(Status::default());
@@ -1076,6 +1642,10 @@ mod tests {
             #[cfg(target_os = "macos")]
             automation_permission: Some(false),
             ha_feedback: String::new(),
+            plugins: Vec::new(),
+            plugin_catalog: None,
+            installing_plugin: None,
+            confirm_uninstall_plugin: None,
         };
         let pages = [
             ("onboarding_welcome", Page::Welcome, Action::EditHa),
@@ -1134,6 +1704,7 @@ mod tests {
                 );
             }
             let mut canvas = Canvas::new(W, height, palette::BACKGROUND);
+            let mut plugin_ui = plugin_page::PluginPageState::default();
             paint(
                 &mut canvas,
                 PaintInput {
@@ -1148,6 +1719,7 @@ mod tests {
                     physical_w: W * 2,
                     physical_h: height * 2,
                 },
+                &mut plugin_ui,
             );
             super::super::dialog_canvas::write_snapshot_png(
                 &canvas,
@@ -1175,6 +1747,7 @@ mod tests {
                 super::super::dialog_canvas::Palette::DARK.background,
             );
             canvas.set_palette(super::super::dialog_canvas::Palette::DARK);
+            let mut plugin_ui = plugin_page::PluginPageState::default();
             paint(
                 &mut canvas,
                 PaintInput {
@@ -1189,6 +1762,7 @@ mod tests {
                     physical_w: W * 2,
                     physical_h: height * 2,
                 },
+                &mut plugin_ui,
             );
             super::super::dialog_canvas::write_snapshot_png(
                 &canvas,
@@ -1229,6 +1803,7 @@ mod tests {
             );
         }
         let mut canvas = Canvas::new(W, height, palette::BACKGROUND);
+        let mut plugin_ui = plugin_page::PluginPageState::default();
         paint(
             &mut canvas,
             PaintInput {
@@ -1243,6 +1818,7 @@ mod tests {
                 physical_w: W * 2,
                 physical_h: height * 2,
             },
+            &mut plugin_ui,
         );
         super::super::dialog_canvas::write_snapshot_png(
             &canvas,
@@ -1250,5 +1826,615 @@ mod tests {
             snap_dir.as_deref(),
             "settings_status_mixed",
         );
+    }
+
+    #[test]
+    fn renders_localsend_plugin_pages_and_resizes_dynamically() {
+        use crate::plugins::{
+            PluginSnapshot, PluginState,
+            protocol::{
+                PickerKind, PluginId, Tone, UiButton, UiButtonKind, UiDocument, UiListItem, UiNode,
+                UiSegment, UiToggleItem,
+            },
+        };
+
+        let make_view = |doc: UiDocument, dark_mode: bool| View {
+            status: Some(Status {
+                mic: MicState::Enabled,
+                capture: crate::audio::Capture {
+                    complete: true,
+                    ..Default::default()
+                },
+                mqtt: MqttStatus::Connected,
+                ha: crate::home_assistant::HaStatus::Connected,
+                door_protection: true,
+                fresh: true,
+                ..Status::default()
+            }),
+            failed: false,
+            dark_mode,
+            login: ("Starts when you sign in", None),
+            notification: NotificationState::Available,
+            notification_prefs: NotificationPreferences::default(),
+            notification_summary: notification_summary(NotificationPreferences::default()),
+            shortcut: ShortcutRow::default(),
+            ha_bindings: Vec::new(),
+            ha_shortcuts_available: true,
+            shortcuts_offset: 0,
+            confirm_remove_shortcut: None,
+            ha_configured: true,
+            ha_check: Some(true),
+            door_sensor: None,
+            door_enabled: false,
+            allow_mic_override: false,
+            focus_target: None,
+            restore_focus: false,
+            focus_targets: None,
+            exposure: std::array::from_fn(|_| String::new()),
+            exposure_summary: String::new(),
+            commands: Vec::new(),
+            commands_offset: 0,
+            confirm_remove_command: None,
+            testing_command: None,
+            preset: None,
+            tray: Visibility::default(),
+            #[cfg(target_os = "macos")]
+            media_permission: Some(true),
+            #[cfg(target_os = "macos")]
+            automation_permission: Some(true),
+            ha_feedback: String::new(),
+            plugins: vec![PluginSnapshot {
+                id: PluginId::parse("localsend").unwrap(),
+                name: "LocalSend".into(),
+                version: "0.1.0".into(),
+                description: "LAN file & text transfer".into(),
+                enabled: true,
+                ha_plugin_switch: true,
+                state: PluginState::Running,
+                badge: "Online".into(),
+                tone: Tone::Ok,
+                detail: "2 peer(s) on LAN".into(),
+                ui: Some(doc),
+                capabilities: vec!["ui".into(), "dropzone".into()],
+                tray_item: None,
+            }],
+            plugin_catalog: None,
+            installing_plugin: None,
+            confirm_uninstall_plugin: None,
+        };
+
+        let btn = |id: &str, label: &str, kind: UiButtonKind, disabled: bool, picker| UiButton {
+            id: id.into(),
+            label: label.into(),
+            kind,
+            disabled,
+            picker,
+            icon: None,
+        };
+
+        let peers = vec![
+            UiListItem {
+                id: "p1".into(),
+                title: "Yami's iPhone".into(),
+                subtitle: "192.168.1.42 · iPhone 16 Pro".into(),
+                badge: Some("HTTPS".into()),
+                badge_tone: None,
+                badge_action_id: None,
+                favorite: true,
+                action_id: Some("fav_toggle:p1".into()),
+                action_label: Some("Unstar".into()),
+                actions: Vec::new(),
+                context_actions: Vec::new(),
+            },
+            UiListItem {
+                id: "p2".into(),
+                title: "Studio iPad".into(),
+                subtitle: "192.168.1.88 · iPadOS".into(),
+                badge: Some("HTTPS".into()),
+                badge_tone: None,
+                badge_action_id: None,
+                favorite: false,
+                action_id: Some("fav_toggle:p2".into()),
+                action_label: Some("Star".into()),
+                actions: Vec::new(),
+                context_actions: Vec::new(),
+            },
+        ];
+
+        let transfer_idle = UiDocument {
+            hide_host_header: false,
+            sticky_top: Vec::new(),
+            nodes: vec![
+                UiNode::Toolbar {
+                    segments: vec![
+                        UiSegment {
+                            id: "view_transfer".into(),
+                            label: "Transfer".into(),
+                            active: true,
+                        },
+                        UiSegment {
+                            id: "view_settings".into(),
+                            label: "Settings".into(),
+                            active: false,
+                        },
+                    ],
+                    meta: "Listening :53317 · yamis-MacBook-Pro".into(),
+                    actions: Vec::new(),
+                },
+                UiNode::Columns {
+                    left: vec![UiNode::List {
+                        id: "queue".into(),
+                        title: "Send".into(),
+                        header_action: None,
+                        selectable: false,
+                        selected: None,
+                        empty_text: "Drop files or folders anywhere".into(),
+                        empty_detail: "Or add files, folders, or clipboard below".into(),
+                        compact: true,
+                        items: Vec::new(),
+                        footer_left: vec![
+                            btn(
+                                "pick_files",
+                                "+ Files",
+                                UiButtonKind::Secondary,
+                                false,
+                                Some(PickerKind::Files),
+                            ),
+                            btn(
+                                "pick_folder",
+                                "+ Folder",
+                                UiButtonKind::Secondary,
+                                false,
+                                Some(PickerKind::Folder),
+                            ),
+                        ],
+                        footer_right: vec![
+                            btn(
+                                "send_clipboard",
+                                "Clipboard",
+                                UiButtonKind::Secondary,
+                                false,
+                                None,
+                            ),
+                            btn("send_selected", "Send", UiButtonKind::Primary, true, None),
+                        ],
+                    }],
+                    right: vec![UiNode::List {
+                        id: "peer".into(),
+                        title: "Nearby Devices (1)".into(),
+                        header_action: Some(btn(
+                            "refresh_peers",
+                            "Refresh",
+                            UiButtonKind::Secondary,
+                            false,
+                            None,
+                        )),
+                        selectable: true,
+                        selected: Some("p1".into()),
+                        empty_text: String::new(),
+                        empty_detail: String::new(),
+                        compact: false,
+                        items: vec![peers[0].clone()],
+                        footer_left: Vec::new(),
+                        footer_right: Vec::new(),
+                    }],
+                    split_pct: 50,
+                },
+                UiNode::Disclosure {
+                    id: "toggle_manual".into(),
+                    title: "Manual connect & PIN".into(),
+                    meta: "IP address or receiver PIN".into(),
+                    expanded: false,
+                    children: Vec::new(),
+                },
+                UiNode::Disclosure {
+                    id: "toggle_recent".into(),
+                    title: "Recent Transfers".into(),
+                    meta: "1 item".into(),
+                    expanded: false,
+                    children: Vec::new(),
+                },
+            ],
+        };
+
+        let transfer_active = UiDocument {
+            hide_host_header: false,
+            sticky_top: Vec::new(),
+            nodes: vec![
+                transfer_idle.nodes[0].clone(),
+                UiNode::Banner {
+                    tone: Tone::Accent,
+                    title: "Incoming text from Yami's iPhone (192.168.1.42)".into(),
+                    detail: "https://homeassistant.local:8123/lovelace/office".into(),
+                    actions: vec![
+                        btn(
+                            "accept_and_copy_incoming",
+                            "Accept & Copy",
+                            UiButtonKind::Primary,
+                            false,
+                            None,
+                        ),
+                        btn(
+                            "accept_incoming",
+                            "Accept",
+                            UiButtonKind::Secondary,
+                            false,
+                            None,
+                        ),
+                        btn(
+                            "decline_incoming",
+                            "Decline",
+                            UiButtonKind::Danger,
+                            false,
+                            None,
+                        ),
+                    ],
+                },
+                UiNode::Progress {
+                    label: "Sending firmware-v2.4.bin".into(),
+                    detail: "18.4 MB / 42.0 MB".into(),
+                    fraction: 0.44,
+                    cancel_action_id: Some("cancel_transfer".into()),
+                },
+                UiNode::Columns {
+                    left: vec![UiNode::List {
+                        id: "queue".into(),
+                        title: "Send (2 · 14.8 MB)".into(),
+                        header_action: Some(btn(
+                            "clear_queue",
+                            "Clear",
+                            UiButtonKind::Secondary,
+                            false,
+                            None,
+                        )),
+                        selectable: false,
+                        selected: None,
+                        empty_text: String::new(),
+                        empty_detail: String::new(),
+                        compact: true,
+                        items: vec![
+                            UiListItem {
+                                id: "q1".into(),
+                                title: "schematic-rev3.pdf".into(),
+                                subtitle: "4.2 MB".into(),
+                                badge: None,
+                                badge_tone: None,
+                                badge_action_id: None,
+                                favorite: false,
+                                action_id: Some("remove_queue:q1".into()),
+                                action_label: Some("Remove".into()),
+                                actions: Vec::new(),
+                                context_actions: Vec::new(),
+                            },
+                            UiListItem {
+                                id: "q2".into(),
+                                title: "demo-capture.mov".into(),
+                                subtitle: "10.6 MB".into(),
+                                badge: None,
+                                badge_tone: None,
+                                badge_action_id: None,
+                                favorite: false,
+                                action_id: Some("remove_queue:q2".into()),
+                                action_label: Some("Remove".into()),
+                                actions: Vec::new(),
+                                context_actions: Vec::new(),
+                            },
+                        ],
+                        footer_left: vec![
+                            btn(
+                                "pick_files",
+                                "+ Files",
+                                UiButtonKind::Secondary,
+                                false,
+                                Some(PickerKind::Files),
+                            ),
+                            btn(
+                                "pick_folder",
+                                "+ Folder",
+                                UiButtonKind::Secondary,
+                                false,
+                                Some(PickerKind::Folder),
+                            ),
+                        ],
+                        footer_right: vec![
+                            btn(
+                                "send_clipboard",
+                                "Clipboard",
+                                UiButtonKind::Secondary,
+                                false,
+                                None,
+                            ),
+                            btn(
+                                "send_selected",
+                                "Send (2)",
+                                UiButtonKind::Primary,
+                                false,
+                                None,
+                            ),
+                        ],
+                    }],
+                    right: vec![UiNode::List {
+                        id: "peer".into(),
+                        title: "Nearby Devices (2)".into(),
+                        header_action: Some(btn(
+                            "refresh_peers",
+                            "Refresh",
+                            UiButtonKind::Secondary,
+                            false,
+                            None,
+                        )),
+                        selectable: true,
+                        selected: Some("p1".into()),
+                        empty_text: String::new(),
+                        empty_detail: String::new(),
+                        compact: false,
+                        items: peers,
+                        footer_left: Vec::new(),
+                        footer_right: Vec::new(),
+                    }],
+                    split_pct: 50,
+                },
+                UiNode::Disclosure {
+                    id: "toggle_manual".into(),
+                    title: "Manual connect & PIN".into(),
+                    meta: "PIN set".into(),
+                    expanded: true,
+                    children: vec![UiNode::Columns {
+                        left: vec![UiNode::TextInput {
+                            id: "manual_addr".into(),
+                            label: "Connect by IP (optional)".into(),
+                            value: String::new(),
+                            placeholder: "192.168.1.42:53317".into(),
+                            masked: false,
+                            submit_label: Some("Probe".into()),
+                        }],
+                        right: vec![UiNode::TextInput {
+                            id: "target_pin".into(),
+                            label: "Receiver PIN (if remote device requires one)".into(),
+                            value: "1234".into(),
+                            placeholder: "Leave blank if none".into(),
+                            masked: true,
+                            submit_label: Some("Set".into()),
+                        }],
+                        split_pct: 50,
+                    }],
+                },
+                UiNode::Disclosure {
+                    id: "toggle_recent".into(),
+                    title: "Recent Transfers".into(),
+                    meta: "1 item".into(),
+                    expanded: true,
+                    children: vec![UiNode::List {
+                        id: "recent".into(),
+                        title: String::new(),
+                        header_action: None,
+                        selectable: false,
+                        selected: None,
+                        empty_text: String::new(),
+                        empty_detail: String::new(),
+                        compact: false,
+                        items: vec![UiListItem {
+                            id: "r1".into(),
+                            title: "2 file(s) from Yami's iPhone".into(),
+                            subtitle: "/Users/yami/Downloads/LocalSend".into(),
+                            badge: None,
+                            badge_tone: None,
+                            badge_action_id: None,
+                            favorite: false,
+                            action_id: Some("recent_open:r1".into()),
+                            action_label: Some("Open Folder".into()),
+                            actions: Vec::new(),
+                            context_actions: Vec::new(),
+                        }],
+                        footer_left: Vec::new(),
+                        footer_right: Vec::new(),
+                    }],
+                },
+            ],
+        };
+
+        let settings_doc = UiDocument {
+            hide_host_header: false,
+            sticky_top: Vec::new(),
+            nodes: vec![
+                UiNode::Toolbar {
+                    segments: vec![
+                        UiSegment {
+                            id: "view_transfer".into(),
+                            label: "Transfer".into(),
+                            active: false,
+                        },
+                        UiSegment {
+                            id: "view_settings".into(),
+                            label: "Settings".into(),
+                            active: true,
+                        },
+                    ],
+                    meta: "Listening :53317 · yamis-MacBook-Pro".into(),
+                    actions: Vec::new(),
+                },
+                UiNode::Columns {
+                    left: vec![
+                        UiNode::ToggleGroup {
+                            title: "Transfer behavior".into(),
+                            items: vec![
+                                UiToggleItem {
+                                    id: "receive_enabled".into(),
+                                    label: "Receive files on LAN".into(),
+                                    subtitle: "Accept incoming LocalSend v2.1 transfers".into(),
+                                    checked: true,
+                                },
+                                UiToggleItem {
+                                    id: "quick_save".into(),
+                                    label: "Quick Save".into(),
+                                    subtitle: "Auto-accept incoming transfers without prompting"
+                                        .into(),
+                                    checked: false,
+                                },
+                                UiToggleItem {
+                                    id: "verify_checksums".into(),
+                                    label: "Verify SHA-256 checksums".into(),
+                                    subtitle: "Reject corrupted uploads when a hash is provided"
+                                        .into(),
+                                    checked: true,
+                                },
+                                UiToggleItem {
+                                    id: "web_share".into(),
+                                    label: "Web Share download link".into(),
+                                    subtitle: "Serve queued files over HTTPS on your LAN".into(),
+                                    checked: false,
+                                },
+                                UiToggleItem {
+                                    id: "clear_queue_after_send".into(),
+                                    label: "Clear queue after sending".into(),
+                                    subtitle: "Empty the send queue after transfers finish".into(),
+                                    checked: true,
+                                },
+                            ],
+                        },
+                        UiNode::List {
+                            id: "favorites".into(),
+                            title: "Favorite Devices (1)".into(),
+                            header_action: None,
+                            selectable: false,
+                            selected: None,
+                            empty_text: String::new(),
+                            empty_detail: String::new(),
+                            compact: false,
+                            items: vec![UiListItem {
+                                id: "p1".into(),
+                                title: "Yami's iPhone".into(),
+                                subtitle: "192.168.1.42:53317".into(),
+                                badge: Some("Saved".into()),
+                                badge_tone: None,
+                                badge_action_id: None,
+                                favorite: false,
+                                action_id: Some("fav_remove:p1".into()),
+                                action_label: Some("Remove".into()),
+                                actions: Vec::new(),
+                                context_actions: Vec::new(),
+                            }],
+                            footer_left: Vec::new(),
+                            footer_right: Vec::new(),
+                        },
+                    ],
+                    right: vec![
+                        UiNode::SectionLabel {
+                            title: "Identity & Storage".into(),
+                        },
+                        UiNode::PathPicker {
+                            id: "save_dir".into(),
+                            label: "Save folder".into(),
+                            value: "/Users/yami/Downloads/LocalSend".into(),
+                            kind: PickerKind::Folder,
+                            button_label: Some("Change".into()),
+                        },
+                        UiNode::TextInput {
+                            id: "alias".into(),
+                            label: "Device alias".into(),
+                            value: "Yami-MacBook".into(),
+                            placeholder: "HexaAgent".into(),
+                            masked: false,
+                            submit_label: Some("Save".into()),
+                        },
+                        UiNode::TextInput {
+                            id: "port".into(),
+                            label: "Server port (restarts listener)".into(),
+                            value: "53317".into(),
+                            placeholder: "53317".into(),
+                            masked: false,
+                            submit_label: Some("Save".into()),
+                        },
+                        UiNode::TextInput {
+                            id: "pin".into(),
+                            label: "Incoming PIN (blank = off)".into(),
+                            value: String::new(),
+                            placeholder: "No PIN".into(),
+                            masked: true,
+                            submit_label: Some("Save".into()),
+                        },
+                    ],
+                    split_pct: 54,
+                },
+            ],
+        };
+
+        let idle_view = make_view(transfer_idle.clone(), false);
+        let active_view = make_view(transfer_active.clone(), false);
+        let settings_view = make_view(settings_doc.clone(), false);
+        let h_idle = idle_view.height(Page::Plugin(0));
+        let h_active = active_view.height(Page::Plugin(0));
+        let h_settings = settings_view.height(Page::Plugin(0));
+        assert!(
+            h_active > h_idle,
+            "active LocalSend view ({h_active}) should grow taller than idle ({h_idle})"
+        );
+        assert!(
+            (PLUGIN_PAGE_MIN_HEIGHT..=PLUGIN_PAGE_MAX_HEIGHT).contains(&h_settings),
+            "settings height ({h_settings}) out of bounds"
+        );
+
+        let snap_dir = std::env::var_os("HEXA_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+        let cases = [
+            ("localsend_transfer_light", idle_view, false, false),
+            (
+                "localsend_transfer_drop_light",
+                make_view(transfer_idle, false),
+                false,
+                true,
+            ),
+            ("localsend_transfer_active_light", active_view, false, false),
+            ("localsend_settings_light", settings_view, false, false),
+            (
+                "localsend_transfer_dark",
+                make_view(transfer_active, true),
+                true,
+                false,
+            ),
+            (
+                "localsend_settings_dark",
+                make_view(settings_doc, true),
+                true,
+                false,
+            ),
+        ];
+        for (name, view, dark, hovered_files) in cases {
+            let page = Page::Plugin(0);
+            let height = view.height(page);
+            let buttons = buttons_for(&view, page, height);
+            let pal = if dark {
+                super::super::dialog_canvas::Palette::DARK
+            } else {
+                super::super::dialog_canvas::Palette::LIGHT
+            };
+            let mut canvas = Canvas::new(W, height, pal.background);
+            canvas.set_palette(pal);
+            let mut plugin_ui = plugin_page::PluginPageState {
+                hovered_files,
+                ..Default::default()
+            };
+            paint(
+                &mut canvas,
+                PaintInput {
+                    view: &view,
+                    page,
+                    height,
+                    buttons: &buttons,
+                    current_focus: Action::Navigate(Page::Plugins),
+                    hovered: None,
+                    pressed: None,
+                    feedback_text: "",
+                    physical_w: W * 2,
+                    physical_h: height * 2,
+                },
+                &mut plugin_ui,
+            );
+            super::super::dialog_canvas::write_snapshot_png(
+                &canvas,
+                (W * 2, height * 2),
+                snap_dir.as_deref(),
+                name,
+            );
+        }
     }
 }

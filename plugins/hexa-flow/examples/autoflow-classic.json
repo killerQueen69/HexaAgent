@@ -1,0 +1,244 @@
+{
+  "version": 1,
+  "watched_folders": [
+    {
+      "id": "downloads",
+      "label": "Downloads",
+      "path": "{downloads}",
+      "recursive": false,
+      "enabled": true
+    },
+    {
+      "id": "desktop",
+      "label": "Desktop",
+      "path": "{desktop}",
+      "recursive": false,
+      "enabled": true
+    }
+  ],
+  "rules": [
+    {
+      "id": "desktop_screenshots",
+      "name": "Desktop Screenshots",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "desktop",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["png", "jpg", "jpeg", "heic", "tiff"]
+        },
+        {
+          "type": "is_screenshot",
+          "use_os_metadata": true,
+          "pattern": "(?i)^(screenshot|screen\\s*shot)\\b"
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/Image/Screenshots/{ym}/{name}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "mac_dmg_install",
+      "name": "macOS DMG Auto-Install",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "platform_is",
+          "os": "mac_os"
+        },
+        {
+          "type": "extension_in",
+          "extensions": ["dmg"]
+        }
+      ],
+      "actions": [
+        {
+          "type": "install_mac_dmg",
+          "delete_dmg": true
+        }
+      ]
+    },
+    {
+      "id": "videos_media",
+      "name": "Videos & Media",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["mp4", "mkv", "mov", "avi", "wmv", "flv", "webm", "m4v"]
+        },
+        {
+          "type": "media_parse",
+          "kind": "any_video",
+          "strip_brackets": true,
+          "junk_words": "egydead,witanime,akwam,cima4u,mycima,shahid4u,arabseed,faselhd,cimaclub,movizland,topcinema,yts,rarbg,ettv,eztv,psa,pahe,galaxyrg,tigole,qxr,amzn,nf,dsnp,hmax,atvp,web-dl,webrip,web,bluray,bdrip,brrip,dvdrip,hdrip,hdtv,cam,ts,tc,hd,uhd,fhd,sd,2160p,1080p,720p,480p,360p,4k,8k,10bit,8bit,hdr,dv,x264,x265,h264,h265,hevc,av1,xvid,aac,ac3,eac3,dts,ddp5.1,5.1,7.1,extended,unrated,directors.cut,remastered,proper,repack,multi,dubbed,subbed,vostfr,arabic,english,source"
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/{media_path}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "books_ebooks",
+      "name": "Books & Ebooks",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "any",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["epub", "mobi", "azw3", "djvu"]
+        },
+        {
+          "type": "pdf_pages",
+          "op": "gte",
+          "pages": 80
+        },
+        {
+          "type": "name_matches",
+          "op": "regex",
+          "value": "(?i)(?:^|[\\s._-])(edition|1st\\s*ed|2nd\\s*ed|3rd\\s*ed|\\d+th\\s*ed|o'?reilly|wiley|springer|packt|manning|apress|no\\s*starch|mcgraw|pearson|cambridge|oxford|isbn|handbook|textbook|guide\\s+to|introduction\\s+to|algorithms|programming\\s+in)(?:[\\s._-]|$).*\\.pdf$",
+          "case_sensitive": false
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/pdf/Books/{name}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "pdfs",
+      "name": "PDFs",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["pdf"]
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/pdf/{name}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "documents",
+      "name": "Documents",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": [
+            "doc", "docx", "pages", "rtf", "odt",
+            "xls", "xlsx", "numbers", "csv", "tsv", "ods",
+            "ppt", "pptx", "key", "odp",
+            "txt", "md",
+            "rs", "py", "js", "ts", "tsx", "jsx", "html", "css", "scss",
+            "json", "yaml", "yml", "toml", "xml", "sql", "sh", "zsh",
+            "bash", "c", "cpp", "h", "hpp", "java", "go", "swift", "kt",
+            "rb", "php"
+          ]
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/Documents/{kind_folder}/{name}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "images",
+      "name": "Images",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["jpg", "jpeg", "png", "gif", "webp", "heic", "svg", "bmp", "tiff"]
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/Image/{name}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "audio",
+      "name": "Audio",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["mp3", "wav", "flac", "aac", "m4a", "ogg"]
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/Audio/{name}",
+          "collision": "skip"
+        }
+      ]
+    },
+    {
+      "id": "archives_installers",
+      "name": "Archives & Installers",
+      "enabled": true,
+      "stop_on_match": true,
+      "folder_id": "downloads",
+      "match_mode": "all",
+      "conditions": [
+        {
+          "type": "extension_in",
+          "extensions": ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "pkg", "iso"]
+        }
+      ],
+      "actions": [
+        {
+          "type": "move",
+          "destination": "{downloads}/{kind_folder}/{name}",
+          "collision": "skip"
+        }
+      ]
+    }
+  ]
+}

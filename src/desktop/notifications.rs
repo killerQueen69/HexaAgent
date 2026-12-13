@@ -11,13 +11,56 @@ mod platform;
 #[cfg(target_os = "macos")]
 pub use platform::NotificationSetup;
 pub use platform::Notifications;
+#[cfg(windows)]
+pub use platform::unregister_com_server;
 
 use super::indicator::{capture_names, mic_label};
 use crate::{
-    agent::{MqttStatus, RemoteActionEvent, RemoteActionKind, SHUTDOWN_COUNTDOWN_SECS, Status},
+    agent::{
+        InboundNotification, MqttStatus, NotificationButton, RemoteActionEvent, RemoteActionKind,
+        SHUTDOWN_COUNTDOWN_SECS, Status,
+    },
     home_assistant::HaStatus,
+    plugins::protocol::{PluginId, PluginNotifyAction},
     privacy::MicState,
 };
+
+const PLUGIN_NOTIFY_PREFIX: &str = "plugin:";
+
+pub fn build_plugin_notification(
+    plugin_id: &PluginId,
+    notif_id: &str,
+    title: String,
+    message: String,
+    sound: bool,
+    actions: Vec<PluginNotifyAction>,
+) -> InboundNotification {
+    InboundNotification {
+        id: format!("{PLUGIN_NOTIFY_PREFIX}{plugin_id}:{notif_id}"),
+        title,
+        subtitle: None,
+        message,
+        image_path: None,
+        sound,
+        actions: actions
+            .into_iter()
+            .take(4)
+            .map(|a| NotificationButton {
+                id: a.id,
+                title: a.title,
+                reply: false,
+                placeholder: None,
+            })
+            .collect(),
+    }
+}
+
+pub fn parse_plugin_notification_id(raw: &str) -> Option<(PluginId, String)> {
+    let rest = raw.strip_prefix(PLUGIN_NOTIFY_PREFIX)?;
+    let (plugin_raw, notif_id) = rest.split_once(':')?;
+    let plugin_id = PluginId::parse(plugin_raw).ok()?;
+    Some((plugin_id, notif_id.to_owned()))
+}
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, fs, path::Path};
@@ -62,7 +105,7 @@ impl<K: PartialEq> NotificationStack<K> {
             .flatten()
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) fn clear(&mut self) {
         self.ids.clear();
     }
@@ -77,10 +120,11 @@ pub enum NotificationCategory {
     HaShortcuts,
     ConnectionHealth,
     RemoteActions,
+    Plugins,
 }
 
 impl NotificationCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::MicState,
         Self::MicUse,
         Self::CameraUse,
@@ -88,6 +132,7 @@ impl NotificationCategory {
         Self::HaShortcuts,
         Self::ConnectionHealth,
         Self::RemoteActions,
+        Self::Plugins,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -99,6 +144,7 @@ impl NotificationCategory {
             Self::HaShortcuts => "Home Assistant shortcuts",
             Self::ConnectionHealth => "Connection & auth issues",
             Self::RemoteActions => "Remote commands & power",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -111,6 +157,7 @@ impl NotificationCategory {
             Self::HaShortcuts => "Confirm or report errors for Home Assistant shortcut keys.",
             Self::ConnectionHealth => "Alert on HA/MQTT auth failures or disconnects.",
             Self::RemoteActions => "Show when Home Assistant triggers power or custom commands.",
+            Self::Plugins => "Alerts and transfer prompts from installed plugins.",
         }
     }
 }
@@ -126,6 +173,7 @@ pub struct NotificationPreferences {
     pub ha_shortcuts: bool,
     pub connection_health: bool,
     pub remote_actions: bool,
+    pub plugins: bool,
     pub alert_sound: bool,
 }
 
@@ -140,6 +188,7 @@ impl Default for NotificationPreferences {
             ha_shortcuts: true,
             connection_health: true,
             remote_actions: false,
+            plugins: true,
             alert_sound: false,
         }
     }
@@ -155,6 +204,7 @@ impl NotificationPreferences {
             NotificationCategory::HaShortcuts => self.ha_shortcuts,
             NotificationCategory::ConnectionHealth => self.connection_health,
             NotificationCategory::RemoteActions => self.remote_actions,
+            NotificationCategory::Plugins => self.plugins,
         }
     }
 
@@ -167,6 +217,7 @@ impl NotificationPreferences {
             NotificationCategory::HaShortcuts => self.ha_shortcuts = enabled,
             NotificationCategory::ConnectionHealth => self.connection_health = enabled,
             NotificationCategory::RemoteActions => self.remote_actions = enabled,
+            NotificationCategory::Plugins => self.plugins = enabled,
         }
     }
 

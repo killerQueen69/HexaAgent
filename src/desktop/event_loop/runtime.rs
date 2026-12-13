@@ -6,7 +6,7 @@ use super::super::macos_setup;
 use super::{
     super::{
         commands_dialog,
-        dialog_canvas::{self, ThemeMode},
+        dialog_canvas::ThemeMode,
         ha_dialog,
         indicator::Indicator,
         mqtt_dialog::{Dialog, Group},
@@ -197,6 +197,7 @@ pub(super) struct SetupViewInput<'a> {
     pub(super) exposure: &'a ExposureState,
     pub(super) ha_check: Option<bool>,
     pub(super) tray: super::super::indicator::Visibility,
+    pub(super) plugins: Vec<crate::plugins::PluginSnapshot>,
     #[cfg(target_os = "linux")]
     pub(super) desktop: bool,
 }
@@ -239,6 +240,10 @@ pub(super) fn setup_view(input: SetupViewInput<'_>) -> setup_dialog::View {
         #[cfg(target_os = "macos")]
         automation_permission: None,
         ha_feedback: input.ha_feedback.into(),
+        plugins: input.plugins,
+        plugin_catalog: None,
+        installing_plugin: None,
+        confirm_uninstall_plugin: None,
     }
 }
 
@@ -308,26 +313,11 @@ pub(super) fn spawn_linux_reexec(exe: &Path, path: &Path, desktop: bool) {
     }
 }
 
-pub(super) fn focus_active_dialog(
-    setup: &Option<setup_dialog::Dialog>,
-    mqtt_dialog: &Option<Dialog>,
-    commands_dialog: &Option<commands_dialog::Dialog>,
-    ha_dialog: &Option<ha_dialog::Dialog>,
-    recorder: &Option<Recorder>,
-) -> bool {
-    if let Some(dialog) = mqtt_dialog {
-        dialog_canvas::focus_window(&dialog.window);
-    } else if let Some(dialog) = commands_dialog {
-        dialog.show();
-    } else if let Some(dialog) = recorder {
-        dialog_canvas::focus_window(&dialog.window);
-    } else if let Some(dialog) = ha_dialog {
-        dialog.show();
-    } else if let Some(dialog) = setup {
-        dialog.show();
-    } else {
+pub(super) fn focus_active_dialog(setup: &Option<setup_dialog::Dialog>) -> bool {
+    let Some(dialog) = setup else {
         return false;
-    }
+    };
+    dialog.show();
     true
 }
 
@@ -340,10 +330,12 @@ pub(super) struct UiResources<'a> {
     pub(super) shortcut: &'a mut Option<Shortcut>,
     pub(super) indicator: &'a mut Option<Indicator>,
     pub(super) instance_guard: &'a mut Option<crate::instance::InstanceGuard>,
+    pub(super) plugin_manager: &'a mut crate::plugins::PluginManager,
 }
 
 impl UiResources<'_> {
     pub(super) fn teardown(self) {
+        self.plugin_manager.stop_all();
         self.recorder.take();
         self.mqtt_dialog.take();
         self.commands_dialog.take();

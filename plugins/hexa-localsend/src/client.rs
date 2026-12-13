@@ -1,0 +1,368 @@
+//! Outbound LocalSend v2.1 client: walks files/folders, computes streaming SHA-256,
+//! negotiates `prepare-upload`, streams `upload`, supports mid-transfer `cancel`, and sends text.
+use crate::{
+    discovery::{LocalInfo, Peer, build_http_client},
+    identity::Identity,
+    protocol::{FileDto, PrepareUploadRequest, PrepareUploadResponse},
+};
+use anyhow::{Context, Result, bail};
+use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{fs::File, sync::mpsc};
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+#[derive(Clone, Debug)]
+pub struct QueuedFile {
+    pub id: String,
+    pub path: PathBuf,
+    pub display_name: String,
+    pub size: u64,
+}
+
+#[derive(Debug)]
+pub enum SendProgress {
+    Started {
+        peer_ip: std::net::IpAddr,
+        session_id: String,
+    },
+    Transferring {
+        file_name: String,
+        sent_bytes: u64,
+        total_bytes: u64,
+    },
+    Finished {
+        count: usize,
+        peer_alias: String,
+        is_clipboard: bool,
+    },
+    Failed(String),
+}
+
+/// Expand dropped/picked files & folders into a flat list of `QueuedFile`s.
+pub fn collect_paths(paths: &[PathBuf]) -> Vec<QueuedFile> {
+    let mut out = Vec::new();
+    for raw in paths {
+        if raw.is_file() {
+            if let Ok(meta) = std::fs::metadata(raw) {
+                let name = raw
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                out.push(QueuedFile {
+                    id: Uuid::new_v4().to_string(),
+                    path: raw.clone(),
+                    display_name: name,
+                    size: meta.len(),
+                });
+            }
+        } else if raw.is_dir() {
+            let parent = raw.parent().unwrap_or(raw);
+            for entry in WalkDir::new(raw).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(parent)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push(QueuedFile {
+                        id: Uuid::new_v4().to_string(),
+                        path: entry.path().to_path_buf(),
+                        display_name: rel,
+                        size: meta.len(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn peer_base_url(peer: &Peer) -> String {
+    let host = match peer.ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!("{}://{host}:{}", peer.protocol.as_str(), peer.port)
+}
+
+pub async fn send_files(
+    identity: Identity,
+    local_info: LocalInfo,
+    peer: Peer,
+    files: Vec<QueuedFile>,
+    pin: Option<String>,
+    cancel: CancellationToken,
+    progress_tx: mpsc::UnboundedSender<SendProgress>,
+) {
+    let res = send_files_inner(
+        &identity,
+        &local_info,
+        &peer,
+        &files,
+        pin.as_deref(),
+        &cancel,
+        &progress_tx,
+    )
+    .await;
+    match res {
+        Ok(count) => {
+            let _ = progress_tx.send(SendProgress::Finished {
+                count,
+                peer_alias: peer.alias,
+                is_clipboard: false,
+            });
+        }
+        Err(err) => {
+            let _ = progress_tx.send(SendProgress::Failed(format!("{err:#}")));
+        }
+    }
+}
+
+async fn send_files_inner(
+    identity: &Identity,
+    local_info: &LocalInfo,
+    peer: &Peer,
+    files: &[QueuedFile],
+    pin: Option<&str>,
+    cancel: &CancellationToken,
+    progress_tx: &mpsc::UnboundedSender<SendProgress>,
+) -> Result<usize> {
+    let expected_fp = (peer.fingerprint.len() == 64).then(|| peer.fingerprint.clone());
+    let client = build_http_client(identity, expected_fp)?;
+    let base = peer_base_url(peer);
+
+    let mut dto_map = HashMap::new();
+    let mut by_id = HashMap::new();
+    for q in files {
+        let mime = mime_guess::from_path(&q.path)
+            .first_or_octet_stream()
+            .to_string();
+        dto_map.insert(
+            q.id.clone(),
+            FileDto {
+                id: q.id.clone(),
+                file_name: q.display_name.clone(),
+                size: q.size,
+                file_type: mime,
+                // Omit upfront SHA-256 (matching official LocalSend) so large files/folders
+                // deliver the prepare-upload accept prompt immediately over TLS.
+                sha256: None,
+                preview: None,
+                metadata: None,
+            },
+        );
+        by_id.insert(q.id.clone(), q);
+    }
+
+    let mut prep_url = format!("{base}/api/localsend/v2/prepare-upload");
+    if let Some(p) = pin.filter(|s| !s.is_empty()) {
+        let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("pin", p)
+            .finish();
+        prep_url.push('?');
+        prep_url.push_str(&encoded);
+    }
+
+    let req_body = PrepareUploadRequest {
+        info: local_info.register_dto(),
+        files: dto_map,
+    };
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => bail!("Cancelled"),
+        r = client.post(&prep_url).json(&req_body).send() => r.context("prepare-upload failed")?,
+    };
+
+    match resp.status().as_u16() {
+        204 => bail!("No files accepted by {}", peer.alias),
+        401 => bail!("PIN required or incorrect"),
+        403 => bail!("Transfer declined by {}", peer.alias),
+        409 => bail!("{} is busy with another transfer", peer.alias),
+        s if !(200..300).contains(&s) => bail!("Peer returned HTTP {s}"),
+        _ => {}
+    }
+
+    let prep: PrepareUploadResponse = resp
+        .json()
+        .await
+        .context("Invalid prepare-upload response")?;
+    if prep.files.is_empty() {
+        bail!("No files accepted by {}", peer.alias);
+    }
+    let _ = progress_tx.send(SendProgress::Started {
+        peer_ip: peer.ip,
+        session_id: prep.session_id.clone(),
+    });
+    let total_bytes: u64 = prep
+        .files
+        .keys()
+        .filter_map(|id| by_id.get(id).map(|q| q.size))
+        .sum();
+    let sent_so_far = Arc::new(AtomicU64::new(0));
+    let mut uploaded = 0usize;
+
+    for (file_id, token) in &prep.files {
+        if cancel.is_cancelled() {
+            let _ = fire_cancel(&client, &base, &prep.session_id).await;
+            bail!("Cancelled");
+        }
+        let Some(q) = by_id.get(file_id) else {
+            continue;
+        };
+        let file = File::open(&q.path).await?;
+        let counter = Arc::clone(&sent_so_far);
+        let ptx = progress_tx.clone();
+        let name = q.display_name.clone();
+        let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+
+        let buf_cap = (q.size as usize).clamp(4 * 1024, 256 * 1024);
+        let stream = ReaderStream::with_capacity(file, buf_cap).map_ok(move |chunk| {
+            let done =
+                counter.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+            if let Ok(mut ts) = last_emit.lock()
+                && ts.elapsed() >= Duration::from_millis(150)
+            {
+                *ts = Instant::now();
+                let _ = ptx.send(SendProgress::Transferring {
+                    file_name: name.clone(),
+                    sent_bytes: done,
+                    total_bytes,
+                });
+            }
+            chunk
+        });
+
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("sessionId", &prep.session_id)
+            .append_pair("fileId", file_id)
+            .append_pair("token", token)
+            .finish();
+        let upload_url = format!("{base}/api/localsend/v2/upload?{query}");
+        let up_fut = client
+            .post(&upload_url)
+            .header("Content-Length", q.size.to_string())
+            .body(reqwest::Body::wrap_stream(stream))
+            .send();
+
+        let up_resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = fire_cancel(&client, &base, &prep.session_id).await;
+                bail!("Cancelled");
+            }
+            r = up_fut => r.context("upload request failed")?,
+        };
+        if !up_resp.status().is_success() {
+            let _ = fire_cancel(&client, &base, &prep.session_id).await;
+            bail!("Upload failed with HTTP {}", up_resp.status().as_u16());
+        }
+        uploaded += 1;
+    }
+
+    if cancel.is_cancelled() {
+        bail!("Cancelled");
+    }
+    Ok(uploaded)
+}
+
+async fn fire_cancel(client: &reqwest::Client, base: &str, session_id: &str) -> Result<()> {
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("sessionId", session_id)
+        .finish();
+    let _ = client
+        .post(format!("{base}/api/localsend/v2/cancel?{query}"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    Ok(())
+}
+
+/// Send plain clipboard text to peer using LocalSend's `text/plain` preview transfer.
+pub async fn send_text(
+    identity: Identity,
+    local_info: LocalInfo,
+    peer: Peer,
+    text: String,
+    pin: Option<String>,
+) -> Result<()> {
+    let expected_fp = (peer.fingerprint.len() == 64).then(|| peer.fingerprint.clone());
+    let client = build_http_client(&identity, expected_fp)?;
+    let base = peer_base_url(&peer);
+
+    let file_id = Uuid::new_v4().to_string();
+    let sha: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut files = HashMap::new();
+    files.insert(
+        file_id.clone(),
+        FileDto {
+            id: file_id.clone(),
+            file_name: format!("{file_id}.txt"),
+            size: text.len() as u64,
+            file_type: "text/plain".into(),
+            sha256: Some(sha),
+            preview: Some(text.clone()),
+            metadata: None,
+        },
+    );
+
+    let mut prep_url = format!("{base}/api/localsend/v2/prepare-upload");
+    if let Some(p) = pin.as_deref().filter(|s| !s.is_empty()) {
+        let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("pin", p)
+            .finish();
+        prep_url.push('?');
+        prep_url.push_str(&encoded);
+    }
+
+    let resp = client
+        .post(&prep_url)
+        .json(&PrepareUploadRequest {
+            info: local_info.register_dto(),
+            files,
+        })
+        .send()
+        .await?;
+
+    match resp.status().as_u16() {
+        204 => return Ok(()),
+        401 => bail!("PIN required or incorrect"),
+        403 => bail!("Transfer declined by {}", peer.alias),
+        409 => bail!("{} is busy with another transfer", peer.alias),
+        s if !(200..300).contains(&s) => bail!("Peer returned HTTP {s}"),
+        _ => {}
+    }
+    // If peer returned 200 with a token, upload the UTF-8 text body too.
+    if let Ok(prep) = resp.json::<PrepareUploadResponse>().await
+        && let Some(token) = prep.files.get(&file_id)
+    {
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("sessionId", &prep.session_id)
+            .append_pair("fileId", &file_id)
+            .append_pair("token", token)
+            .finish();
+        client
+            .post(format!("{base}/api/localsend/v2/upload?{query}"))
+            .body(text)
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    Ok(())
+}

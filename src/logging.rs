@@ -87,28 +87,32 @@ pub(crate) fn log(path: &Path, message: &str) {
 }
 
 pub(crate) fn open_log(config_path: &Path) -> anyhow::Result<()> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    use anyhow::Context;
     let file = config_path.with_file_name("agent.log");
     if !file.exists() {
         let _ = fs::OpenOptions::new().create(true).append(true).open(&file);
     }
+    open_path(&file)
+}
+
+pub(crate) fn open_path(target: &Path) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use anyhow::Context;
     #[cfg(target_os = "macos")]
     {
         let status = std::process::Command::new("open")
-            .arg(&file)
+            .arg(target)
             .status()
-            .context("Could not open agent.log")?;
-        anyhow::ensure!(status.success(), "Could not open agent.log");
+            .with_context(|| format!("Could not open {}", target.display()))?;
+        anyhow::ensure!(status.success(), "Could not open {}", target.display());
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
         let status = std::process::Command::new("xdg-open")
-            .arg(&file)
+            .arg(target)
             .status()
-            .context("Could not open agent.log")?;
-        anyhow::ensure!(status.success(), "Could not open agent.log");
+            .with_context(|| format!("Could not open {}", target.display()))?;
+        anyhow::ensure!(status.success(), "Could not open {}", target.display());
         Ok(())
     }
     #[cfg(windows)]
@@ -118,12 +122,12 @@ pub(crate) fn open_log(config_path: &Path) -> anyhow::Result<()> {
             Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
             core::{PCWSTR, w},
         };
-        let wide: Vec<u16> = file
+        let wide: Vec<u16> = target
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `ShellExecuteW` opens the log file with the default viewer.
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path passed to `ShellExecuteW`.
         let result = unsafe {
             ShellExecuteW(
                 None,
@@ -134,7 +138,11 @@ pub(crate) fn open_log(config_path: &Path) -> anyhow::Result<()> {
                 SW_SHOWNORMAL,
             )
         };
-        anyhow::ensure!(result.0 as usize > 32, "Could not open agent.log");
+        anyhow::ensure!(
+            result.0 as usize > 32,
+            "Could not open {}",
+            target.display()
+        );
         Ok(())
     }
 }

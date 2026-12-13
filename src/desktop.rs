@@ -7,6 +7,7 @@ use std::{ffi::OsString, path::PathBuf};
 mod commands_dialog;
 mod dialog_canvas;
 mod event_loop;
+mod file_picker;
 mod focus_target;
 mod ha_dialog;
 mod indicator;
@@ -21,6 +22,9 @@ mod power_permissions;
 mod recorder;
 mod setup_dialog;
 mod shortcut;
+#[cfg(has_ui_probe)]
+#[rustfmt::skip]
+mod ui_probe;
 #[cfg(unix)]
 mod unix_signal;
 mod wake_adapter;
@@ -31,7 +35,11 @@ pub(crate) fn run() -> Result<()> {
     let mut argument = None;
     let mut background = false;
     for value in std::env::args_os().skip(1) {
-        if value == "--background" {
+        if value == "--background"
+            || value.to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("-Embedding") || s.eq_ignore_ascii_case("/Embedding")
+            })
+        {
             background = true;
         } else if argument.is_none() {
             argument = Some(value);
@@ -71,6 +79,8 @@ pub(crate) fn run_upgrade_stop() -> std::process::ExitCode {
 }
 
 pub(crate) fn run_uninstall_cleanup() -> std::process::ExitCode {
+    #[cfg(windows)]
+    notifications::unregister_com_server();
     let argument = std::env::args_os()
         .skip(1)
         .find(|value| value != crate::uninstall::UNINSTALL_CLEANUP_ARG && value != "--background");

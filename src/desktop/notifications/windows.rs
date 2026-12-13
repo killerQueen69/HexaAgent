@@ -1,51 +1,76 @@
 use super::{
-    super::mic_icon, LocalAction, LocalNotification, MAX_STACKED_NOTIFICATIONS, NotificationStack,
+    super::mic_icon, LocalAction, LocalNotification, MAX_STACKED_NOTIFICATIONS,
+    NotificationCategory, NotificationStack,
 };
 use crate::{
-    agent::{InboundNotification, NotificationActionEvent},
+    agent::{InboundNotification, NotificationActionEvent, session_os},
     logging::log,
     windows_com::{ComGuard, take_co_os_string},
 };
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
-    ffi::{OsStr, OsString},
+    ffi::{OsStr, OsString, c_void},
+    fmt::Write as _,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows::{
     Data::Xml::Dom::XmlDocument,
-    Foundation::{IPropertyValue, TypedEventHandler},
+    Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler},
     UI::Notifications::{
-        NotificationSetting, ToastActivatedEventArgs, ToastDismissalReason,
-        ToastDismissedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier,
+        NotificationSetting, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification,
+        ToastNotificationManager, ToastNotifier,
     },
     Win32::{
-        Foundation::{HANDLE, HWND},
+        Foundation::{
+            BOOL, CLASS_E_NOAGGREGATION, E_POINTER, ERROR_FILE_NOT_FOUND, HANDLE, HWND, WIN32_ERROR,
+        },
         Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID},
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, IPersistFile,
-                STGM_READ,
+                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+                CoCreateInstance, CoRegisterClassObject, CoRevokeClassObject, IClassFactory,
+                IClassFactory_Impl, IPersistFile, REGCLS_MULTIPLEUSE, STGM_READ,
                 StructuredStorage::{
                     InitPropVariantFromCLSID, PVCHF_DEFAULT, PropVariantChangeType,
                 },
             },
+            Power::{
+                DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+                PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
+            },
             Registry::{
-                HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, RegCloseKey, RegOpenKeyExW,
-                RegQueryValueExW,
+                HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+                REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+                RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
             },
             Variant::VT_LPWSTR,
             WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
         },
-        UI::Shell::{
-            FOLDERID_Programs, FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT,
-            PropertiesSystem::IPropertyStore, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+        UI::{
+            Notifications::{
+                INotificationActivationCallback, INotificationActivationCallback_Impl,
+                NOTIFICATION_USER_INPUT_DATA,
+            },
+            Shell::{
+                FOLDERID_Programs, FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT,
+                PropertiesSystem::IPropertyStore, QUNS_NOT_PRESENT, SHGetKnownFolderPath,
+                SHQueryUserNotificationState, ShellExecuteW, ShellLink,
+            },
+            WindowsAndMessaging::{REGISTER_NOTIFICATION_FLAGS, SW_SHOWNORMAL},
         },
-        UI::WindowsAndMessaging::SW_SHOWNORMAL,
     },
-    core::{GUID, HSTRING, IInspectable, Interface, PCWSTR, PROPVARIANT, w},
+    core::{
+        GUID, HSTRING, IUnknown, Interface, PCWSTR, PROPVARIANT, Result as WinResult, implement, w,
+    },
 };
 
 type ActionCallback = Arc<dyn Fn(NotificationActionEvent) + Send + Sync>;
@@ -54,8 +79,234 @@ type LocalActionCallback = Arc<dyn Fn(LocalAction) + Send + Sync>;
 const APP_ID: &str = "com.hexatech.hexa-agent";
 const LOCAL_GROUP: &str = "hexa-local";
 const INBOUND_GROUP: &str = "ha-inbound";
-// The shell uses this stub activator to retain protocol toasts in Notification Center.
 const TOAST_ACTIVATOR: GUID = GUID::from_u128(0x16fc26d0_3f50_4102_a7b3_ada2a6998064);
+const TOAST_ACTIVATOR_CLSID_SUBKEY: &str =
+    r"Software\Classes\CLSID\{16fc26d0-3f50-4102-a7b3-ada2a6998064}";
+const TOAST_ACTIVATOR_SERVER_SUBKEY: &str =
+    r"Software\Classes\CLSID\{16fc26d0-3f50-4102-a7b3-ada2a6998064}\LocalServer32";
+const LOCAL_TOAST_TTL: Duration = Duration::from_secs(120);
+const WINDOWS_EPOCH_SECS: i64 = 11_644_473_600;
+const GUID_SESSION_DISPLAY_STATUS: GUID = GUID::from_u128(0x2B84C20E_AD23_4DDF_93DB_05FFBD7EFCA5);
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+const DEVICE_NOTIFY_CALLBACK: REGISTER_NOTIFICATION_FLAGS = REGISTER_NOTIFICATION_FLAGS(2);
+const PBT_POWERSETTINGCHANGE: u32 = 0x8013;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k")]
+enum ToastArgs {
+    #[serde(rename = "l")]
+    Local { a: String },
+    #[serde(rename = "i")]
+    Inbound { n: String, a: String },
+}
+
+#[implement(INotificationActivationCallback)]
+struct ToastActivator {
+    action_handler: Arc<Mutex<Option<ActionCallback>>>,
+    local_action_handler: Arc<Mutex<Option<LocalActionCallback>>>,
+}
+
+impl INotificationActivationCallback_Impl for ToastActivator_Impl {
+    fn Activate(
+        &self,
+        _appusermodelid: &PCWSTR,
+        invokedargs: &PCWSTR,
+        data: *const NOTIFICATION_USER_INPUT_DATA,
+        count: u32,
+    ) -> WinResult<()> {
+        if invokedargs.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `invokedargs` is a valid NUL-terminated UTF-16 string supplied by Windows.
+        let Ok(raw) = (unsafe { invokedargs.to_string() }) else {
+            return Ok(());
+        };
+        let Ok(parsed) = serde_json::from_str::<ToastArgs>(&raw) else {
+            return Ok(());
+        };
+        match parsed {
+            ToastArgs::Local { a } => {
+                if let Some(action) = LocalAction::from_id(&a) {
+                    let cb = self
+                        .local_action_handler
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    if let Some(cb) = cb {
+                        cb(action);
+                    }
+                }
+            }
+            ToastArgs::Inbound { n, a } => {
+                let mut reply = None;
+                if !data.is_null() && count > 0 {
+                    // SAFETY: Windows provides `count` initialized `NOTIFICATION_USER_INPUT_DATA` entries.
+                    let entries = unsafe { std::slice::from_raw_parts(data, count as usize) };
+                    for entry in entries {
+                        if entry.Key.is_null() || entry.Value.is_null() {
+                            continue;
+                        }
+                        // SAFETY: Both pointers are non-null NUL-terminated UTF-16 strings from Windows.
+                        let pair = unsafe { (entry.Key.to_string(), entry.Value.to_string()) };
+                        if let (Ok(key), Ok(val)) = pair
+                            && key == "reply"
+                            && !val.is_empty()
+                        {
+                            reply = Some(val);
+                            break;
+                        }
+                    }
+                }
+                let action_id = if a.is_empty() {
+                    Some("default".to_owned())
+                } else {
+                    Some(a)
+                };
+                let event = NotificationActionEvent {
+                    event_type: if reply.is_some() { "reply" } else { "action" },
+                    notification_id: n,
+                    action_id,
+                    reply,
+                };
+                let cb = self
+                    .action_handler
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(cb) = cb {
+                    cb(event);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[implement(IClassFactory)]
+struct ToastActivatorFactory {
+    action_handler: Arc<Mutex<Option<ActionCallback>>>,
+    local_action_handler: Arc<Mutex<Option<LocalActionCallback>>>,
+}
+
+impl IClassFactory_Impl for ToastActivatorFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Option<&IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut c_void,
+    ) -> WinResult<()> {
+        if ppvobject.is_null() {
+            return Err(E_POINTER.into());
+        }
+        // SAFETY: `ppvobject` was verified non-null above.
+        unsafe { *ppvobject = std::ptr::null_mut() };
+        if punkouter.is_some() {
+            return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        let activator: IUnknown = ToastActivator {
+            action_handler: Arc::clone(&self.action_handler),
+            local_action_handler: Arc::clone(&self.local_action_handler),
+        }
+        .into();
+        // SAFETY: `riid` and `ppvobject` are valid COM out-parameters for `QueryInterface`.
+        unsafe { activator.query(riid, ppvobject).ok() }
+    }
+
+    fn LockServer(&self, _flock: BOOL) -> WinResult<()> {
+        Ok(())
+    }
+}
+
+struct ComActivator(u32);
+
+impl Drop for ComActivator {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid cookie returned by `CoRegisterClassObject` on this apartment.
+        let _ = unsafe { CoRevokeClassObject(self.0) };
+    }
+}
+
+struct DisplayObserver {
+    handle: *mut c_void,
+    state: *mut AtomicU8,
+}
+
+impl DisplayObserver {
+    fn new() -> Self {
+        unsafe extern "system" fn callback(
+            context: *const c_void,
+            event_type: u32,
+            setting: *const c_void,
+        ) -> u32 {
+            if event_type == PBT_POWERSETTINGCHANGE && !context.is_null() && !setting.is_null() {
+                // SAFETY: `context` points to our live `AtomicU8` until Drop unregisters;
+                // `setting` points to a `POWERBROADCAST_SETTING` supplied by Windows.
+                unsafe {
+                    let atom = &*(context as *const AtomicU8);
+                    let broadcast = &*(setting as *const POWERBROADCAST_SETTING);
+                    if broadcast.DataLength >= 1 {
+                        atom.store(broadcast.Data[0], Ordering::Release);
+                    }
+                }
+            }
+            0
+        }
+
+        // Default to 1 (PowerMonitorOn) until Windows delivers the initial state callback.
+        let state = Box::into_raw(Box::new(AtomicU8::new(1)));
+        let params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(callback),
+            Context: state.cast(),
+        };
+        let mut handle = std::ptr::null_mut();
+        for guid in [GUID_SESSION_DISPLAY_STATUS, GUID_CONSOLE_DISPLAY_STATE] {
+            // SAFETY: `params` is passed as `HANDLE` when `DEVICE_NOTIFY_CALLBACK` is set.
+            let reg = unsafe {
+                PowerSettingRegisterNotification(
+                    &guid,
+                    DEVICE_NOTIFY_CALLBACK,
+                    HANDLE((&params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut _),
+                    &mut handle,
+                )
+            };
+            if reg == WIN32_ERROR(0) && !handle.is_null() {
+                return Self { handle, state };
+            }
+        }
+        // SAFETY: Registration failed, so no callback holds `state`.
+        unsafe {
+            drop(Box::from_raw(state));
+        }
+        Self {
+            handle: std::ptr::null_mut(),
+            state: std::ptr::null_mut(),
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        if self.state.is_null() {
+            return true;
+        }
+        // SAFETY: `self.state` remains live until `Drop`.
+        unsafe { &*self.state }.load(Ordering::Acquire) == 1
+    }
+}
+
+impl Drop for DisplayObserver {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `PowerSettingRegisterNotification`.
+            let _ =
+                unsafe { PowerSettingUnregisterNotification(HPOWERNOTIFY(self.handle as isize)) };
+        }
+        if !self.state.is_null() {
+            // SAFETY: Unregistration completed above before freeing `state`.
+            unsafe {
+                drop(Box::from_raw(self.state));
+            }
+        }
+    }
+}
 
 struct Apartment;
 
@@ -73,6 +324,9 @@ pub struct Notifications {
     local_action_handler: Arc<Mutex<Option<LocalActionCallback>>>,
     stacked: RefCell<NotificationStack<(&'static str, String)>>,
     next_stack_id: Cell<u32>,
+    display: DisplayObserver,
+    // Must drop before `_apartment` so `CoRevokeClassObject` runs while COM/WinRT is initialized.
+    _com_activator: Option<ComActivator>,
     _apartment: Apartment,
 }
 
@@ -81,17 +335,68 @@ impl Notifications {
         // SAFETY: Called on the UI thread, which uses a single-threaded apartment.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let apartment = Apartment;
+        if let Err(error) = register_com_server(path) {
+            log(
+                path,
+                &format!("Toast COM server registration failed: {error:#}"),
+            );
+        }
         register_shortcut(path).context("Register Start menu notification identity")?;
+        let action_handler = Arc::new(Mutex::new(None));
+        let local_action_handler = Arc::new(Mutex::new(None));
+        let factory: IClassFactory = ToastActivatorFactory {
+            action_handler: Arc::clone(&action_handler),
+            local_action_handler: Arc::clone(&local_action_handler),
+        }
+        .into();
+        // SAFETY: STA is initialized on this thread; `factory` implements `IClassFactory`.
+        let com_activator = match unsafe {
+            CoRegisterClassObject(
+                &TOAST_ACTIVATOR,
+                &factory,
+                CLSCTX_LOCAL_SERVER,
+                REGCLS_MULTIPLEUSE,
+            )
+        } {
+            Ok(cookie) => Some(ComActivator(cookie)),
+            Err(error) => {
+                log(
+                    path,
+                    &format!("Toast COM activator registration failed: {error:#}"),
+                );
+                None
+            }
+        };
         let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
         Ok(Self {
             notifier,
             config: path.into(),
-            action_handler: Arc::new(Mutex::new(None)),
-            local_action_handler: Arc::new(Mutex::new(None)),
+            action_handler,
+            local_action_handler,
             stacked: RefCell::new(NotificationStack::new(MAX_STACKED_NOTIFICATIONS)),
             next_stack_id: Cell::new(0),
+            display: DisplayObserver::new(),
+            _com_activator: com_activator,
             _apartment: apartment,
         })
+    }
+
+    pub fn clear(&self) {
+        self.stacked.borrow_mut().clear();
+        if let Ok(history) = ToastNotificationManager::History() {
+            let _ = history.ClearWithId(&HSTRING::from(APP_ID));
+        }
+    }
+
+    fn should_suppress_popup(&self) -> bool {
+        if !self.display.is_on() {
+            return true;
+        }
+        // SAFETY: `SHQueryUserNotificationState` is a read-only Win32 query.
+        if unsafe { SHQueryUserNotificationState() }.ok() == Some(QUNS_NOT_PRESENT) {
+            return true;
+        }
+        session_os::is_locked() == Some(true)
     }
 
     fn track_stacked(&self, group: &'static str, tag: &str) {
@@ -152,8 +457,9 @@ impl Notifications {
                 &format!("Notification icon failed: {error:#}"),
             ),
         }
+        let suppress = self.should_suppress_popup();
         let toast_node = xml.SelectSingleNode(&HSTRING::from("//toast"))?;
-        if !notification.sound {
+        if !notification.sound || suppress {
             let audio_el = xml.CreateElement(&HSTRING::from("audio"))?;
             audio_el.SetAttribute(&HSTRING::from("silent"), &HSTRING::from("true"))?;
             toast_node.AppendChild(&audio_el)?;
@@ -162,10 +468,10 @@ impl Notifications {
             let actions_el = xml.CreateElement(&HSTRING::from("actions"))?;
             let action_el = xml.CreateElement(&HSTRING::from("action"))?;
             action_el.SetAttribute(&HSTRING::from("content"), &HSTRING::from(button.title))?;
-            action_el.SetAttribute(
-                &HSTRING::from("arguments"),
-                &HSTRING::from(button.action.id()),
-            )?;
+            let args = serde_json::to_string(&ToastArgs::Local {
+                a: button.action.id().to_owned(),
+            })?;
+            action_el.SetAttribute(&HSTRING::from("arguments"), &HSTRING::from(&args))?;
             action_el.SetAttribute(
                 &HSTRING::from("activationType"),
                 &HSTRING::from("foreground"),
@@ -176,6 +482,15 @@ impl Notifications {
 
         let toast = ToastNotification::CreateToastNotification(&xml)?;
         toast.SetGroup(&HSTRING::from(LOCAL_GROUP))?;
+        if suppress {
+            let _ = toast.SetSuppressPopup(true);
+        }
+        if !matches!(
+            notification.category,
+            NotificationCategory::ConnectionHealth
+        ) {
+            set_expiration(&toast, LOCAL_TOAST_TTL);
+        }
         match notification.replace_tag {
             Some(tag) => {
                 toast.SetTag(&HSTRING::from(tag))?;
@@ -187,25 +502,6 @@ impl Notifications {
                 toast.SetTag(&HSTRING::from(&tag))?;
                 self.track_stacked(LOCAL_GROUP, &tag);
             }
-        }
-
-        if notification.action.is_some() {
-            let handler_ref = Arc::clone(&self.local_action_handler);
-            let activated =
-                TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
-                    if let Some(inspectable) = args
-                        && let Ok(event_args) = inspectable.cast::<ToastActivatedEventArgs>()
-                        && let Ok(raw_args) = event_args.Arguments()
-                        && let Some(action) = LocalAction::from_id(&raw_args.to_string())
-                    {
-                        let cb = handler_ref.lock().ok().and_then(|guard| guard.clone());
-                        if let Some(cb) = cb {
-                            cb(action);
-                        }
-                    }
-                    Ok(())
-                });
-            let _ = toast.Activated(&activated);
         }
 
         self.notifier.Show(&toast)?;
@@ -241,8 +537,15 @@ impl Notifications {
             image_el.SetAttribute(&HSTRING::from("src"), &HSTRING::from(url.as_str()))?;
             binding.AppendChild(&image_el)?;
         }
+        let suppress = self.should_suppress_popup();
+        let toast_el = xml.DocumentElement()?;
+        let launch = serde_json::to_string(&ToastArgs::Inbound {
+            n: notification.id.clone(),
+            a: "default".to_owned(),
+        })?;
+        toast_el.SetAttribute(&HSTRING::from("launch"), &HSTRING::from(&launch))?;
         let toast_node = xml.SelectSingleNode(&HSTRING::from("//toast"))?;
-        if !notification.sound {
+        if !notification.sound || suppress {
             let audio_el = xml.CreateElement(&HSTRING::from("audio"))?;
             audio_el.SetAttribute(&HSTRING::from("silent"), &HSTRING::from("true"))?;
             toast_node.AppendChild(&audio_el)?;
@@ -266,7 +569,11 @@ impl Notifications {
             for button in &notification.actions {
                 let action_el = xml.CreateElement(&HSTRING::from("action"))?;
                 action_el.SetAttribute(&HSTRING::from("content"), &HSTRING::from(&button.title))?;
-                action_el.SetAttribute(&HSTRING::from("arguments"), &HSTRING::from(&button.id))?;
+                let args = serde_json::to_string(&ToastArgs::Inbound {
+                    n: notification.id.clone(),
+                    a: button.id.clone(),
+                })?;
+                action_el.SetAttribute(&HSTRING::from("arguments"), &HSTRING::from(&args))?;
                 action_el.SetAttribute(
                     &HSTRING::from("activationType"),
                     &HSTRING::from("foreground"),
@@ -282,51 +589,14 @@ impl Notifications {
 
         let toast = ToastNotification::CreateToastNotification(&xml)?;
         toast.SetGroup(&HSTRING::from(INBOUND_GROUP))?;
-        let tag: String = notification.id.chars().take(16).collect();
+        if suppress {
+            let _ = toast.SetSuppressPopup(true);
+        }
+        let tag = inbound_tag(&notification.id);
         if !tag.is_empty() {
             toast.SetTag(&HSTRING::from(&tag))?;
             self.track_stacked(INBOUND_GROUP, &tag);
         }
-
-        let notif_id = notification.id.clone();
-        let handler_ref = Arc::clone(&self.action_handler);
-        let activated =
-            TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
-                let mut action_id = Some("default".to_owned());
-                let mut reply = None;
-                if let Some(inspectable) = args
-                    && let Ok(event_args) = inspectable.cast::<ToastActivatedEventArgs>()
-                {
-                    if let Ok(raw_args) = event_args.Arguments() {
-                        let text = raw_args.to_string();
-                        if !text.is_empty() {
-                            action_id = Some(text);
-                        }
-                    }
-                    if let Ok(input) = event_args.UserInput()
-                        && let Ok(val) = input.Lookup(&HSTRING::from("reply"))
-                        && let Ok(prop) = val.cast::<IPropertyValue>()
-                        && let Ok(text) = prop.GetString()
-                    {
-                        let s = text.to_string();
-                        if !s.is_empty() {
-                            reply = Some(s);
-                        }
-                    }
-                }
-                let event = NotificationActionEvent {
-                    event_type: if reply.is_some() { "reply" } else { "action" },
-                    notification_id: notif_id.clone(),
-                    action_id,
-                    reply,
-                };
-                let cb = handler_ref.lock().ok().and_then(|guard| guard.clone());
-                if let Some(cb) = cb {
-                    cb(event);
-                }
-                Ok(())
-            });
-        let _ = toast.Activated(&activated);
 
         let notif_id = notification.id.clone();
         let handler_ref = Arc::clone(&self.action_handler);
@@ -444,6 +714,89 @@ fn open_settings_uri(uri: &str) -> Result<()> {
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn inbound_tag(id: &str) -> String {
+    if id.chars().count() <= 16 {
+        return id.to_owned();
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn windows_filetime_ticks(time: SystemTime) -> Option<i64> {
+    let unix = time.duration_since(UNIX_EPOCH).ok()?;
+    (unix.as_secs() as i64)
+        .checked_add(WINDOWS_EPOCH_SECS)?
+        .checked_mul(10_000_000)?
+        .checked_add((unix.subsec_nanos() / 100) as i64)
+}
+
+fn set_expiration(toast: &ToastNotification, ttl: Duration) {
+    let Some(target) = SystemTime::now().checked_add(ttl) else {
+        return;
+    };
+    let Some(ticks) = windows_filetime_ticks(target) else {
+        return;
+    };
+    if let Ok(boxed) = PropertyValue::CreateDateTime(DateTime {
+        UniversalTime: ticks,
+    }) && let Ok(reference) = boxed.cast::<IReference<DateTime>>()
+    {
+        let _ = toast.SetExpirationTime(&reference);
+    }
+}
+
+fn register_com_server(config: &Path) -> Result<()> {
+    let executable = std::env::current_exe()?;
+    let config = std::path::absolute(config)?;
+    let mut cmd = OsString::from("\"");
+    cmd.push(executable.as_os_str());
+    cmd.push("\" \"");
+    cmd.push(config.as_os_str());
+    cmd.push("\" --background");
+    let cmd_wide = wide(&cmd);
+    let subkey = wide(OsStr::new(TOAST_ACTIVATOR_SERVER_SUBKEY));
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and `key` receives the opened handle.
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+    }
+    .ok()
+    .context("Create toast activator COM registry key")?;
+    // SAFETY: `cmd_wide` is a live NUL-terminated UTF-16 buffer aligned to `u16`; byte slice is read-only.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(cmd_wide.as_ptr().cast::<u8>(), cmd_wide.len() * 2) };
+    // SAFETY: `key` is a valid opened registry key and `bytes` holds NUL-terminated UTF-16 for `REG_SZ`.
+    let set = unsafe { RegSetValueExW(key, PCWSTR::null(), 0, REG_SZ, Some(bytes)) };
+    // SAFETY: `key` is an owned handle opened by `RegCreateKeyExW` above.
+    let _ = unsafe { RegCloseKey(key) };
+    set.ok()
+        .context("Write toast activator LocalServer32 command")?;
+    Ok(())
+}
+
+pub fn unregister_com_server() {
+    let subkey = wide(OsStr::new(TOAST_ACTIVATOR_CLSID_SUBKEY));
+    // SAFETY: `subkey` is NUL-terminated UTF-16 under `HKEY_CURRENT_USER`.
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr())) };
+    if status != WIN32_ERROR(0) && status != ERROR_FILE_NOT_FOUND {
+        let _ = status;
+    }
 }
 
 fn register_shortcut(config: &Path) -> Result<()> {
@@ -579,4 +932,49 @@ fn startup_disabled_by_system() -> Result<bool> {
     Ok(value_type == REG_BINARY
         && size >= 4
         && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbound_tag_preserves_short_ids_and_avoids_plugin_prefix_collisions() {
+        assert_eq!(inbound_tag("door-alert"), "door-alert");
+        assert_eq!(inbound_tag("0123456789abcdef"), "0123456789abcdef");
+
+        let a = inbound_tag("plugin:hexa-localsend:session-1");
+        let b = inbound_tag("plugin:hexa-localsend:session-2");
+        assert_eq!(a.len(), 16);
+        assert_eq!(b.len(), 16);
+        assert_ne!(a, b);
+        assert_eq!(a, inbound_tag("plugin:hexa-localsend:session-1"));
+    }
+
+    #[test]
+    fn toast_args_roundtrip() {
+        let local = ToastArgs::Local {
+            a: LocalAction::Unmute.id().to_owned(),
+        };
+        let encoded = serde_json::to_string(&local).unwrap();
+        assert_eq!(serde_json::from_str::<ToastArgs>(&encoded).unwrap(), local);
+
+        let inbound = ToastArgs::Inbound {
+            n: "plugin:hexa-localsend:abc:123".to_owned(),
+            a: "default".to_owned(),
+        };
+        let encoded = serde_json::to_string(&inbound).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ToastArgs>(&encoded).unwrap(),
+            inbound
+        );
+    }
+
+    #[test]
+    fn windows_filetime_ticks_matches_unix_epoch() {
+        assert_eq!(
+            windows_filetime_ticks(UNIX_EPOCH),
+            Some(WINDOWS_EPOCH_SECS * 10_000_000)
+        );
+    }
 }

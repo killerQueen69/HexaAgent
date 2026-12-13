@@ -6,7 +6,6 @@ use anyhow::{Result, anyhow};
 use std::{num::NonZeroU32, rc::Rc};
 use tao::{
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::EventLoopWindowTarget,
     keyboard::{KeyCode, ModifiersState},
     window::{CursorIcon, Window},
 };
@@ -31,8 +30,6 @@ pub enum Choice {
 }
 
 pub struct Recorder {
-    // Drop the surface before its window.
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     pub window: Rc<Window>,
     modifiers: ModifiersState,
     pub candidate: Option<String>,
@@ -46,27 +43,21 @@ pub struct Recorder {
     theme_mode: ThemeMode,
 }
 impl Recorder {
-    pub fn new<T: 'static>(
-        target: &EventLoopWindowTarget<T>,
+    pub fn new(
+        window: Rc<Window>,
         current: &str,
         title: &str,
         theme_mode: ThemeMode,
-    ) -> Result<Self> {
-        let builder = super::dialog_canvas::dialog_window(title, WIDTH, HEIGHT, theme_mode);
-        let window = Rc::new(builder.build(target)?);
-        super::dialog_canvas::center_window(&window);
-        let context = softbuffer::Context::new(window.clone())
-            .map_err(|e| anyhow!("Recorder display: {e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone())
-            .map_err(|e| anyhow!("Recorder surface: {e}"))?;
+        focused: bool,
+    ) -> Self {
         let mut canvas = Canvas::new(WIDTH, HEIGHT, palette::BACKGROUND);
         canvas.set_theme(theme_mode.resolve(window.theme()));
-        let out = Self {
-            surface,
+        super::dialog_canvas::configure_window(&window, title, WIDTH, HEIGHT);
+        Self {
             window,
             modifiers: ModifiersState::empty(),
             candidate: None,
-            focused: false,
+            focused,
             hovered: None,
             pressed: None,
             cursor: (0.0, 0.0),
@@ -78,10 +69,7 @@ impl Recorder {
             },
             canvas,
             theme_mode,
-        };
-        out.window.set_always_on_top(true);
-        super::dialog_canvas::focus_window(&out.window);
-        Ok(out)
+        }
     }
     pub fn set_message(&mut self, msg: &str) {
         self.message = msg.into();
@@ -256,16 +244,18 @@ impl Recorder {
         }
         None
     }
-    pub fn draw(&mut self) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        surface: &mut softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    ) -> Result<()> {
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
-        self.surface
+        surface
             .resize(w, h)
             .map_err(|e| anyhow!("Recorder resize: {e}"))?;
-        let mut buf = self
-            .surface
+        let mut buf = surface
             .buffer_mut()
             .map_err(|e| anyhow!("Recorder buffer: {e}"))?;
         paint_recorder(

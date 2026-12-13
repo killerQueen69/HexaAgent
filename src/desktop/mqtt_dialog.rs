@@ -8,7 +8,6 @@ use anyhow::{Result, anyhow};
 use std::{num::NonZeroU32, path::PathBuf, rc::Rc, time::Instant};
 use tao::{
     event::{ElementState, KeyEvent, MouseButton, WindowEvent},
-    event_loop::EventLoopWindowTarget,
     keyboard::{KeyCode, ModifiersState},
     window::{CursorIcon, Window},
 };
@@ -216,7 +215,6 @@ pub enum Choice {
     Cancel,
 }
 pub struct Dialog {
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     pub window: Rc<Window>,
     modifiers: ModifiersState,
     focused: bool,
@@ -259,27 +257,20 @@ enum Hit {
 }
 
 impl Dialog {
-    pub fn new<T: 'static>(
-        target: &EventLoopWindowTarget<T>,
+    pub fn new(
+        window: Rc<Window>,
         cfg: Config,
         page: Page,
         theme_mode: ThemeMode,
-    ) -> Result<Self> {
-        let builder =
-            super::dialog_canvas::dialog_window(page.title(), W, page.height(), theme_mode);
-        let window = Rc::new(builder.build(target)?);
-        super::dialog_canvas::center_window(&window);
-        let context = softbuffer::Context::new(window.clone())
-            .map_err(|e| anyhow!("MQTT settings display: {e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone())
-            .map_err(|e| anyhow!("MQTT settings surface: {e}"))?;
+        focused: bool,
+    ) -> Self {
         let mut canvas = Canvas::new(W, page.height(), palette::BACKGROUND);
         canvas.set_theme(theme_mode.resolve(window.theme()));
+        super::dialog_canvas::configure_window(&window, page.title(), W, page.height());
         let mut out = Self {
-            surface,
             window,
             modifiers: ModifiersState::empty(),
-            focused: false,
+            focused,
             cursor: (0.0, 0.0),
             fields: [
                 cfg.host.clone(),
@@ -323,9 +314,7 @@ impl Dialog {
         if out.active < LABELS.len() {
             out.editor = TextEdit::at_end(&out.fields[out.active]);
         }
-        out.window.set_always_on_top(true);
-        super::dialog_canvas::focus_window(&out.window);
-        Ok(out)
+        out
     }
     pub fn config(&self) -> Result<Config> {
         if self.is_entity_picker() {
@@ -393,9 +382,12 @@ impl Dialog {
         }
     }
 
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
     pub fn set_saving(&mut self, saving: bool) {
         self.saving = saving;
-        self.window.set_always_on_top(!saving);
         if saving {
             self.message("Checking permissions and Home Assistant setup...");
         }
@@ -761,17 +753,19 @@ impl Dialog {
             Hit::Save => Some(Choice::Save),
         }
     }
-    pub fn draw(&mut self) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        surface: &mut softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    ) -> Result<()> {
         let size = self.window.inner_size();
         let can_combine = self.can_combine_power();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
-        self.surface
+        surface
             .resize(w, h)
             .map_err(|e| anyhow!("MQTT settings resize: {e}"))?;
-        let mut buf = self
-            .surface
+        let mut buf = surface
             .buffer_mut()
             .map_err(|e| anyhow!("MQTT settings buffer: {e}"))?;
         let enabled = [

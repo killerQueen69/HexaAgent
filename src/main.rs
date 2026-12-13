@@ -19,6 +19,8 @@ mod logging;
 mod macos_key_access;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod mqtt_config;
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+mod plugins;
 mod privacy;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod shortcut_config;

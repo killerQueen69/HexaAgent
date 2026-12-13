@@ -21,7 +21,10 @@ jobs:
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt
       - name: Check formatting
-        run: cargo +stable fmt --all -- --check
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable fmt --manifest-path plugins/hexa-localsend/Cargo.toml --all -- --check
+          cargo +stable fmt --manifest-path plugins/hexa-flow/Cargo.toml --all -- --check
       - name: Read package version
         id: version
         env:
@@ -117,6 +120,52 @@ jobs:
         run: cargo +stable clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
       - name: Build release binary
         run: cargo +stable build --locked --release --target ${{ matrix.target }}
+      - name: Test, lint, and build hexa-localsend plugin
+        run: |
+          cargo +stable test --locked --manifest-path plugins/hexa-localsend/Cargo.toml --target ${{ matrix.target }}
+          cargo +stable clippy --locked --manifest-path plugins/hexa-localsend/Cargo.toml --target ${{ matrix.target }} --all-targets -- -D warnings
+          cargo +stable build --locked --release --manifest-path plugins/hexa-localsend/Cargo.toml --target ${{ matrix.target }}
+      - name: Stage hexa-localsend plugin binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          out="dist/hexa-localsend-$PACKAGE_VERSION-$PLATFORM"
+          cp "plugins/hexa-localsend/target/$TARGET/release/hexa-localsend" "$out"
+          chmod 755 "$out"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            codesign --force --sign - "$out"
+          fi
+      - name: Stage hexa-localsend plugin binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "plugins/hexa-localsend/target/$env:TARGET/release/hexa-localsend.exe" `
+            "dist/hexa-localsend-$env:PACKAGE_VERSION-$env:PLATFORM.exe"
+      - name: Test, lint, and build hexa-flow plugin
+        run: |
+          cargo +stable test --locked --manifest-path plugins/hexa-flow/Cargo.toml --target ${{ matrix.target }}
+          cargo +stable clippy --locked --manifest-path plugins/hexa-flow/Cargo.toml --target ${{ matrix.target }} --all-targets -- -D warnings
+          cargo +stable build --locked --release --manifest-path plugins/hexa-flow/Cargo.toml --target ${{ matrix.target }}
+      - name: Stage hexa-flow plugin binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          out="dist/hexa-flow-$PACKAGE_VERSION-$PLATFORM"
+          cp "plugins/hexa-flow/target/$TARGET/release/hexa-flow" "$out"
+          chmod 755 "$out"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            codesign --force --sign - "$out"
+          fi
+      - name: Stage hexa-flow plugin binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "plugins/hexa-flow/target/$env:TARGET/release/hexa-flow.exe" `
+            "dist/hexa-flow-$env:PACKAGE_VERSION-$env:PLATFORM.exe"
       - name: Build and check Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -186,5 +235,15 @@ jobs:
         if: runner.os == 'Linux'
         with:
           path: dist/hexa-agent-${{ env.PACKAGE_VERSION }}-${{ matrix.platform }}.flatpak
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/hexa-localsend-${{ env.PACKAGE_VERSION }}-${{ matrix.platform }}${{ runner.os == 'Windows' && '.exe' || '' }}
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/hexa-flow-${{ env.PACKAGE_VERSION }}-${{ matrix.platform }}${{ runner.os == 'Windows' && '.exe' || '' }}
           archive: false
           if-no-files-found: error

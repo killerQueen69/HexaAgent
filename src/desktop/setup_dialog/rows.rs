@@ -5,11 +5,14 @@ use super::super::focus_target::Target;
 use super::super::indicator::{TrayItem, ha_label};
 use super::super::mqtt_dialog::Group;
 use super::super::notifications::{NotificationCategory, NotificationPreferences};
+use super::plugin_page::tone_to_badge;
 use super::{
     Action, Buttons, COMMANDS_PER_PAGE, NotificationState, OptionButton, Page, Row,
     SHORTCUTS_PER_PAGE, TARGETS_PER_PAGE, View,
 };
-use crate::{agent::MqttStatus, mqtt_config::ExposurePreset, privacy::MicState};
+use crate::{
+    agent::MqttStatus, mqtt_config::ExposurePreset, plugins::PluginState, privacy::MicState,
+};
 use std::borrow::Cow;
 
 impl View {
@@ -324,6 +327,8 @@ impl View {
             Page::FocusTargets { kind, offset, .. } => self.rows_focus_targets(kind, offset),
             Page::Tray => self.rows_tray(),
             Page::Notifications => self.rows_notifications(),
+            Page::Plugins => self.rows_plugins(),
+            Page::Plugin(_) => Vec::new(),
             Page::Permissions | Page::Finish => self.rows_permissions(page),
         }
     }
@@ -713,7 +718,7 @@ impl View {
     }
 
     fn rows_tray(&self) -> Vec<Row<'_>> {
-        TrayItem::ALL
+        let mut rows: Vec<Row<'_>> = TrayItem::ALL
             .into_iter()
             .map(|item| {
                 let shown = self.tray.get(item);
@@ -736,7 +741,27 @@ impl View {
                     vec![(button, Action::ShowTrayItem(item, !shown))],
                 )
             })
-            .collect()
+            .collect();
+
+        for (index, plugin) in self.plugins.iter().enumerate() {
+            if !plugin.has_capability("tray") {
+                continue;
+            }
+            let shown = self.tray.plugin_shown(&plugin.id);
+            let (detail, button) = if shown {
+                ("Plugin status & toggle in menu", "Hide")
+            } else {
+                ("Hidden from menu", "Show")
+            };
+            rows.push(Row {
+                title: Cow::Borrowed(plugin.name.as_str()),
+                detail: [Cow::Borrowed(detail), Cow::Borrowed("")],
+                detail_tone: MessageTone::Muted,
+                status: None,
+                buttons: vec![(button, Action::ShowPluginTray(index, !shown))],
+            });
+        }
+        rows
     }
 
     fn rows_notifications(&self) -> Vec<Row<'_>> {
@@ -855,6 +880,118 @@ impl View {
             #[cfg(not(windows))]
             Vec::new(),
         ));
+        rows
+    }
+
+    fn rows_plugins(&self) -> Vec<Row<'_>> {
+        let mut rows: Vec<Row<'_>> = Vec::new();
+        let catalog_entries: &[crate::plugins::catalog::CatalogPlugin] = match &self.plugin_catalog
+        {
+            Some(Ok(entries)) => entries.as_slice(),
+            _ => &[],
+        };
+
+        for (index, plugin) in self.plugins.iter().enumerate() {
+            let title = if plugin.version.is_empty() {
+                Cow::Borrowed(plugin.name.as_str())
+            } else {
+                Cow::Owned(format!("{}  v{}", plugin.name, plugin.version))
+            };
+            let detail = if !plugin.detail.is_empty() {
+                Cow::Borrowed(plugin.detail.as_str())
+            } else if !plugin.description.is_empty() {
+                Cow::Borrowed(plugin.description.as_str())
+            } else {
+                Cow::Borrowed("")
+            };
+            let detail_tone = match plugin.state {
+                PluginState::Crashed { .. } => MessageTone::Error,
+                _ => MessageTone::Muted,
+            };
+            let mut buttons = Vec::new();
+            if plugin.has_capability("ui") || plugin.ui.is_some() {
+                buttons.push(("Open", Action::Navigate(Page::Plugin(index))));
+            }
+            if let Some((cat_idx, _)) = catalog_entries.iter().enumerate().find(|(_, c)| {
+                c.id == plugin.id && !c.version.is_empty() && c.version != plugin.version
+            }) {
+                let label = if self.installing_plugin.as_ref() == Some(&plugin.id) {
+                    "Updating..."
+                } else {
+                    "Update"
+                };
+                buttons.push((label, Action::InstallCatalogPlugin(cat_idx)));
+            }
+            if plugin.enabled
+                && matches!(
+                    plugin.state,
+                    PluginState::Running | PluginState::Crashed { .. }
+                )
+            {
+                buttons.push(("Restart", Action::RestartPlugin(index)));
+            }
+            let uninstall_label = if self.confirm_uninstall_plugin == Some(index) {
+                "Confirm uninstall"
+            } else {
+                "Uninstall"
+            };
+            buttons.push((uninstall_label, Action::UninstallPlugin(index)));
+            buttons.push((
+                toggle_label(plugin.enabled),
+                Action::SetPluginEnabled(index, !plugin.enabled),
+            ));
+            rows.push(Row {
+                title,
+                detail: [detail, Cow::Borrowed("")],
+                detail_tone,
+                status: Some((
+                    Cow::Borrowed(plugin.badge.as_str()),
+                    tone_to_badge(plugin.tone),
+                )),
+                buttons,
+            });
+        }
+
+        // Available catalog plugins not yet installed.
+        for (cat_idx, entry) in catalog_entries.iter().enumerate() {
+            if self.plugins.iter().any(|p| p.id == entry.id) {
+                continue;
+            }
+            let title = if entry.version.is_empty() {
+                Cow::Borrowed(entry.name.as_str())
+            } else {
+                Cow::Owned(format!("{}  v{}", entry.name, entry.version))
+            };
+            let label = if self.installing_plugin.as_ref() == Some(&entry.id) {
+                "Installing..."
+            } else {
+                "Install"
+            };
+            rows.push(Row {
+                title,
+                detail: [Cow::Borrowed(entry.description.as_str()), Cow::Borrowed("")],
+                detail_tone: MessageTone::Muted,
+                status: Some((Cow::Borrowed("Available"), BadgeTone::Muted)),
+                buttons: vec![(label, Action::InstallCatalogPlugin(cat_idx))],
+            });
+        }
+
+        if rows.is_empty() {
+            let detail = match &self.plugin_catalog {
+                None => "Checking available plugins...",
+                Some(Ok(_)) => {
+                    "No plugins installed. Drop a plugin folder into the plugins folder and click Rescan."
+                }
+                Some(Err(err)) => err.as_str(),
+            };
+            rows.push(Row::simple(
+                "No plugins installed",
+                [detail, ""],
+                MessageTone::Muted,
+                None,
+                Vec::new(),
+            ));
+        }
         rows
     }
 }

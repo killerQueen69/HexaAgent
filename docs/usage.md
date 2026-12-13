@@ -259,6 +259,34 @@ Sustained background workload at maximum hardware telemetry frequency (`metric_i
 | **Total MPD requests served** | 2,000 | 2,000 | 2,000 |
 | **Graceful shutdown (`--upgrade-stop`)** | 73.6 ms | 30.2 ms | 62.4 ms |
 
+### 5. Plugin UI stress, memory profiling, and edge-case verification (macOS ARM64)
+
+Measured on macOS ARM64 (Apple M3 Pro, LTO release builds with debug symbols for `leaks`) using a local programmatic UI harness driving the real `hexa-agent` desktop event loop, `SetupDialog`, and both sidecar plugins (`hexa-flow` and `hexa-localsend`) with **3.0 s settle dwell windows** after each phase so OS virtual-memory accounting (`footprint`), `RSS`, open FDs (`lsof`), thread counts, and live Rust heap allocations reflect steady-state memory.
+
+#### Workloads exercised
+- **Host UI & plugin switching**: 15 sustained cycles across `Plugins`, `HexaFlow`, `LocalSend`, `Network`, and `Tray`, dark/light mode toggles, scroll, multi-frame redraws, and dialog open/close cycles.
+- **HexaFlow (25 active rules running simultaneously across 2 watched folders)**: live filesystem watcher batch of 204 mixed files (invoices/receipts regex rules, CSV/glob rules, screenshots, 10 small PDFs, 2 × 10 MiB large PDFs, 10 ZIP archives extracted, 30 media-parsed files with custom junk words, 2 × 6 MiB binaries), followed by a 500-file `Dry Run` + `Run Now` batch and 20 UI rule-editor/discard/tab/pause-resume cycles.
+- **LocalSend (real TLS transfers against an independent local `hexa-localsend` peer)**: outbound and inbound **50 MiB** big files, **2 × (3 × 8 MiB)** medium-file batches, **200 small files** outbound folder transfer + **100 small files** inbound session, SHA-256 mismatch error handling, port switches, and 20 rapid peer-refresh bursts, plus a separate **5-round sustained plateau test** (5 × 30 MiB + 5 × 100 small files = 150 MiB / 500 files).
+
+#### Before vs. after summary
+
+| Metric / Edge Case | Before fixes | After fixes | Delta / Status |
+| --- | --- | --- | --- |
+| **Host `PluginPageState` stale drafts / edits** (20 UI edit cycles) | `21` drafts / `65` edits (`138` at 30 cycles) | **`0` drafts / `0` edits** | Fixed unbounded map leak & stale-draft carryover |
+| **Host settled idle after closing dialog** (`t+4 s`) | `31.00 MiB` fp / `170 KiB` live heap | **`30.00 MiB` fp / `170 KiB` live heap** | Cleanly returns within `+4 KiB` of startup (`166 KiB`) |
+| **HexaFlow live watcher on symlinked paths** (204 files, 25 rules) | `0` processed (`204` left in watch) | **`274` output files** (194 matched + ZIP unpack) | Fixed canonical path mismatch (`/var` ↔ `/private/var`) |
+| **HexaFlow peak / post-task footprint** (25 rules + 2 × 10 MiB PDFs + sweeps) | `14.00 MiB` (`20.1 MiB` RSS) | **`4.09 MiB` peak → `3.95 MiB` settled** (`9.78 MiB` RSS) | **-71.8% (-10.05 MiB)** via 64 KiB streaming PDF scan + macOS `mmap`/`munmap` |
+| **HexaFlow 500-file `Dry Run` NDJSON size** (limit `256 KiB`) | `244,855 B` (93.4% of limit) | **`52,228 B`** (capped at 100 rows + total) | **-78.7%**, prevents >256 KiB NDJSON UI drops |
+| **LocalSend checksum mismatch (`400`) → next `prepare-upload`** | **`409 Conflict`** (server wedged) | **`200 OK`** (slot released immediately) | Fixed permanent active-session wedge on upload error |
+| **LocalSend 50 MiB outbound TLS / 200 small files outbound** | `0.32 s` / timed out poller | **`0.27 s`** (~185 MB/s) / **`0.12 s`** (200/200) | Clamped per-file I/O buffers (`4–256 KiB`) & shared client |
+| **LocalSend peak / post-task footprint** (50 MiB out + 50 MiB in + 200 small) | `5.78 MiB` flat (`8.48 MiB` RSS) | **`4.30 MiB` peak → `3.25 MiB` settled** (`6.02 MiB` RSS) | **-43.8% (-2.53 MiB)**; drops `-1.05 MiB` right after transfer via `mmap`/`munmap` |
+| **macOS `leaks` check** (`hexa-agent`, `hexa-flow`, `hexa-localsend`) | `0 leaks / 0 B` | **`0 leaks / 0 B`** across all 3 processes | Verified zero native/Rust heap leaks |
+
+#### Issues found and fixed
+- **Host plugin UI (`src/desktop/setup_dialog/plugin_page.rs`, `setup_dialog.rs`)**: Stopped inserting unfocused `TextInput` widgets into `PluginPageState.edits` during paint, and pruned `drafts`, `edits`, `focused_input`, and `open_select` whenever a plugin's `UiDocument` removes those control IDs.
+- **HexaFlow (`plugins/hexa-flow/src/pdf.rs`, `watcher.rs`, `engine.rs`, `media.rs`, `ui.rs`, `main.rs`)**: Replaced 4–8 MiB whole/half-file PDF buffers with a single reusable 64 KiB overlapping stream scanner (256 KiB head/tail fast path); matched canonical symlink roots in `folder_id_for_path` so macOS/Linux FSEvents on symlinked folders trigger live rules; capped `DryRunResult` to 100 displayed items with total count so large folders cannot exceed the 256 KiB NDJSON line limit; cached custom media `junk_words` regexes in a 64-entry bounded `RegexCache`; capped/shrunk watcher `pending`/`suppress` maps; drained `run_script_safe` stderr concurrently to prevent >64 KiB pipe deadlocks; added macOS `MmapThresholdAllocator` (`>= 16 KiB` via `mmap`/`munmap`) since macOS `xzone_malloc` ignores `malloc_zone_pressure_relief` (`4.09 MiB` peak → **`3.95 MiB`** settled).
+- **LocalSend (`plugins/hexa-localsend/src/server.rs`, `discovery.rs`, `client.rs`, `main.rs`)**: Cleared `ServerShared.active` immediately on upload stream, checksum, text-limit, and finalize failures and added a 60 s idle session timeout (`expire_stale_session`); added `ServerEvent::OfferExpired` so timed-out manual offers clear the UI; added a 10 s TLS handshake timeout and 32-connection semaphore to the HTTPS server; reused one shared unpinned `reqwest::Client` across multicast replies, peer refreshes, and liveness ticks with an 8-probe concurrency cap; cancelled announce bursts on network restart; clamped per-file stream/write buffers to `4–256 KiB`; bounded peer map (128) and deduplicated/bounded send queue (2,000) with `shrink_to_fit()` on clear; deduplicated redundant `Status` emissions; added macOS `MmapThresholdAllocator` (`>= 16 KiB` via `mmap`/`munmap`) so transfer/TLS burst buffers return immediately to the kernel (`4.30 MiB` peak → **`3.25 MiB`** settled).
+
 ### Key findings
 
 - **Near-zero idle overhead**: Event-driven audio, camera, and WebSocket handling keeps background idle CPU at `0.00–0.007%` across all three operating systems (and `0.052–0.211%` even with all 26 HA entities, HA WebSocket, and MPD enabled at 30 s telemetry).

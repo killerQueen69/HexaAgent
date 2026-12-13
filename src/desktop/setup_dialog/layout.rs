@@ -3,8 +3,8 @@ use super::super::dialog_canvas::{ButtonKind, SMALL_PX, TOGGLE_W, button_width, 
 use super::super::focus_target::Kind;
 use super::{
     Action, BUTTON_HEIGHT, COMMANDS_PER_PAGE, FOOTER_HEIGHT, LEFT, NotificationState, OptionButton,
-    Page, RIGHT, SHORTCUTS_LIST_GAP, SHORTCUTS_PER_PAGE, STATUS_BAR_HEIGHT, STATUS_BAR_TOP, TABS,
-    TABS_TOP, TARGETS_PER_PAGE, View,
+    Page, RIGHT, ROW_TOP_SETTINGS, SHORTCUTS_LIST_GAP, SHORTCUTS_PER_PAGE, STATUS_BAR_HEIGHT,
+    STATUS_BAR_TOP, TABS, TABS_TOP, TARGETS_PER_PAGE, View,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,7 +70,9 @@ fn row_toggle_state(action: Action) -> Option<bool> {
         | Action::SetMicOverride(next)
         | Action::SetRestoreFocus(next)
         | Action::SetCommandExposed(_, next)
-        | Action::SetHaShortcutNotify(_, next) => Some(!next),
+        | Action::SetHaShortcutNotify(_, next)
+        | Action::SetPluginEnabled(_, next)
+        | Action::ShowPluginTray(_, next) => Some(!next),
         Action::ShowTrayItem(item, next) if !item.shows_on_error() => Some(!next),
         _ => None,
     }
@@ -117,7 +119,7 @@ fn push_header_and_tabs(buttons: &mut Vec<Button>, view: &View, page: Page) {
         }
         let gap = 4u32;
         let widths = fit_tab_widths(
-            TABS.map(|(_, label)| button_width(label, 22)),
+            TABS.map(|(_, label)| button_width(label, 16)),
             RIGHT - LEFT,
             gap,
         );
@@ -165,6 +167,33 @@ fn push_header_and_tabs(buttons: &mut Vec<Button>, view: &View, page: Page) {
 }
 
 fn push_row_buttons(buttons: &mut Vec<Button>, view: &View, page: Page) {
+    if let Page::Plugin(idx) = page {
+        if view
+            .plugins
+            .get(idx)
+            .and_then(|p| p.ui.as_ref())
+            .is_some_and(|doc| doc.hide_host_header)
+        {
+            return;
+        }
+        let back_w = button_width("<- Plugins", 20);
+        buttons.push(Button::row(
+            ("<- Plugins", Action::Navigate(Page::Plugins)),
+            ROW_TOP_SETTINGS,
+            LEFT,
+            back_w,
+        ));
+        if view.plugins.get(idx).is_some_and(|p| p.enabled) {
+            let restart_w = button_width("Restart", 20);
+            buttons.push(Button::row(
+                ("Restart", Action::RestartPlugin(idx)),
+                ROW_TOP_SETTINGS,
+                RIGHT - restart_w,
+                restart_w,
+            ));
+        }
+        return;
+    }
     let mut row_top = page.row_top();
     for (index, row) in view.rows(page).into_iter().enumerate() {
         if page == Page::Shortcuts && index == 1 {
@@ -199,16 +228,19 @@ fn push_row_buttons(buttons: &mut Vec<Button>, view: &View, page: Page) {
                 ButtonStyle::Toggle(on)
             } else if matches!(
                 option.1,
-                Action::RemoveCommand(_) | Action::RemoveHaShortcut(_)
+                Action::RemoveCommand(_) | Action::RemoveHaShortcut(_) | Action::UninstallPlugin(_)
             ) {
                 ButtonStyle::Button(ButtonKind::Destructive)
-            } else if option.1 == Action::EditHa && page == Page::Welcome && !view.ha_configured {
+            } else if matches!(option.1, Action::InstallCatalogPlugin(_))
+                || (option.1 == Action::EditHa && page == Page::Welcome && !view.ha_configured)
+            {
                 ButtonStyle::Button(ButtonKind::Primary)
             } else {
                 ButtonStyle::Button(ButtonKind::Secondary)
             };
-            let disabled =
-                matches!(option.1, Action::TestCommand(idx) if view.testing_command == Some(idx));
+            let disabled = matches!(option.1, Action::TestCommand(idx) if view.testing_command == Some(idx))
+                || (matches!(option.1, Action::InstallCatalogPlugin(_))
+                    && view.installing_plugin.is_some());
             buttons.push(
                 Button::row(option, y, ctrl_x, w)
                     .with_style(style)
@@ -439,6 +471,32 @@ fn push_footer_buttons(buttons: &mut Vec<Button>, view: &View, page: Page, heigh
                 ));
                 left_x += toggle_width + 8;
             }
+        }
+        Page::Plugins => {
+            let open_w = button_width("Open plugins folder", 24);
+            buttons.push(Button::row(
+                ("Open plugins folder", Action::OpenPluginsFolder),
+                y,
+                left_x,
+                open_w,
+            ));
+            left_x += open_w + 8;
+            let rescan_w = button_width("Rescan", 24);
+            buttons.push(Button::row(
+                ("Rescan", Action::RescanPlugins),
+                y,
+                left_x,
+                rescan_w,
+            ));
+            left_x += rescan_w + 8;
+            let cat_w = button_width("Refresh catalog", 24);
+            buttons.push(Button::row(
+                ("Refresh catalog", Action::RefreshPluginCatalog),
+                y,
+                left_x,
+                cat_w,
+            ));
+            left_x += cat_w + 8;
         }
         _ => {}
     }

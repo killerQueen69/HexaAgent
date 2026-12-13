@@ -400,7 +400,7 @@ pub enum BadgeTone {
 impl BadgeTone {
     /// Returns (fill, border, dot, dot_halo, key_fg, value_fg).
     /// All text pairs meet >= 4.5:1 contrast in both light and dark themes.
-    const fn colors(self, dark: bool) -> (u32, u32, u32, Option<u32>, u32, u32) {
+    pub(super) const fn colors(self, dark: bool) -> (u32, u32, u32, Option<u32>, u32, u32) {
         if dark {
             match self {
                 Self::Success => (
@@ -1132,6 +1132,7 @@ pub struct Canvas {
     pixels: Pixels,
     background: u32,
     palette: Palette,
+    clip_y: Option<(u32, u32)>,
 }
 
 impl Canvas {
@@ -1144,6 +1145,26 @@ impl Canvas {
             pixels: new_pixels(0, 0),
             background,
             palette: Palette::LIGHT,
+            clip_y: None,
+        }
+    }
+
+    /// Restrict vertical drawing to logical `[top, bottom)` pixels.
+    pub fn set_clip_y(&mut self, range: Option<(u32, u32)>) {
+        self.clip_y = range;
+    }
+
+    fn physical_clip_y(&self) -> (u32, u32) {
+        match self.clip_y {
+            Some((top, bottom)) => {
+                let sy = self.scale_y();
+                let y0 = ((top as f32) * sy).round().clamp(0.0, self.height as f32) as u32;
+                let y1 = ((bottom as f32) * sy)
+                    .round()
+                    .clamp(0.0, self.height as f32) as u32;
+                (y0, y1)
+            }
+            None => (0, self.height),
         }
     }
 
@@ -1207,7 +1228,8 @@ impl Canvas {
 
     #[inline]
     fn blend_pixel(&mut self, x: u32, y: u32, color: u32, alpha: f32) {
-        if x >= self.width || y >= self.height || alpha <= 0.0 {
+        let (cy0, cy1) = self.physical_clip_y();
+        if x >= self.width || y < cy0 || y >= cy1 || alpha <= 0.0 {
             return;
         }
         let idx = (y * self.width + x) as usize;
@@ -1226,10 +1248,14 @@ impl Canvas {
     pub fn rect(&mut self, x: u32, y: u32, width: u32, height: u32, color: u32) {
         let sx = self.scale_x();
         let sy = self.scale_y();
+        let (cy0, cy1) = self.physical_clip_y();
         let x0 = ((x as f32) * sx).round() as u32;
-        let y0 = ((y as f32) * sy).round() as u32;
+        let y0 = (((y as f32) * sy).round() as u32).max(cy0);
         let x1 = (((x + width) as f32) * sx).round().min(self.width as f32) as u32;
-        let y1 = (((y + height) as f32) * sy).round().min(self.height as f32) as u32;
+        let y1 = (((y + height) as f32) * sy).round().min(cy1 as f32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for yy in y0..y1 {
             let row = (yy * self.width) as usize;
             self.px()[row + x0 as usize..row + x1 as usize].fill(color);
@@ -1258,10 +1284,11 @@ impl Canvas {
             self.rect(x, y, width, height, color);
             return;
         }
+        let (cy0, cy1) = self.physical_clip_y();
         let ix0 = x0.floor().max(0.0) as u32;
-        let iy0 = y0.floor().max(0.0) as u32;
+        let iy0 = (y0.floor().max(0.0) as u32).max(cy0);
         let ix1 = x1.ceil().min(self.width as f32) as u32;
-        let iy1 = y1.ceil().min(self.height as f32) as u32;
+        let iy1 = (y1.ceil().min(self.height as f32) as u32).min(cy1);
         let left = x0 + r;
         let right = x1 - r;
         let top = y0 + r;
@@ -1694,11 +1721,27 @@ impl Canvas {
     }
 
     pub fn pill_tone(&mut self, x: u32, y: u32, label: &str, tone: BadgeTone) -> u32 {
+        self.pill_tone_interactive(x, y, label, tone, false)
+    }
+
+    pub fn pill_tone_interactive(
+        &mut self,
+        x: u32,
+        y: u32,
+        label: &str,
+        tone: BadgeTone,
+        hovered: bool,
+    ) -> u32 {
         let (bg, border, _, _, _, fg) = tone.colors(self.palette.dark);
         let height = 24u32;
         let text_w = measure_text(label, SMALL_PX, true);
         let width = text_w + 18;
-        self.card([x, y, width, height], 6, border, bg);
+        self.card(
+            [x, y, width, height],
+            6,
+            if hovered { fg } else { border },
+            bg,
+        );
         let text_y = self.centered_text_y(y, height, SMALL_PX, true, 1);
         self.text_sized(x + 9, text_y, label, SMALL_PX, true, fg);
         width
@@ -1935,6 +1978,25 @@ fn padded_macos_icon_png(raw_png: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn disable_macos_autofill() {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::{NSDictionary, NSString, NSUserDefaults};
+
+    // HexaAgent dialogs render custom canvases with no native password/form fields.
+    // Disabling AppKit's heuristic AutoFill controller prevents macOS from spawning
+    // `com.apple.SafariPlatformSupport.Helper` ("AutoFill (HexaAgent)") on TaoView
+    // focus and leaving it resident after dialog windows close.
+    let key = NSString::from_str("NSAutoFillHeuristicControllerEnabled");
+    // SAFETY: `+[NSNumber numberWithBool:]` returns a valid `NSNumber` object.
+    let no: Retained<AnyObject> = unsafe { msg_send![class!(NSNumber), numberWithBool: false] };
+    let dict = NSDictionary::from_slices(&[&*key], &[&*no]);
+    // SAFETY: `dict` contains `NSString` keys and valid `NSNumber` plist values.
+    unsafe {
+        NSUserDefaults::standardUserDefaults().registerDefaults(&dict);
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn apply_macos_app_icon() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
@@ -1997,6 +2059,13 @@ pub(super) fn focus_window(window: &tao::window::Window) {
     }
     window.set_visible(true);
     window.set_focus();
+    window.request_redraw();
+}
+
+pub(super) fn configure_window(window: &tao::window::Window, title: &str, width: u32, height: u32) {
+    window.set_title(title);
+    window.set_inner_size(tao::dpi::LogicalSize::new(width, height));
+    window.set_cursor_icon(tao::window::CursorIcon::Default);
     window.request_redraw();
 }
 
