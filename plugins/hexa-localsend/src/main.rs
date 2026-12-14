@@ -13,8 +13,8 @@ use anyhow::Result;
 use client::{QueuedFile, SendProgress, collect_paths};
 use discovery::{
     PEER_LIVENESS_SECS, Peer, bind_multicast_sockets, build_http_client,
-    check_peer_alive_with_client, probe_peer, probe_peer_with_client, spawn_announce_burst,
-    spawn_multicast_listeners,
+    check_peer_alive_with_client, local_lan_ipv4s, probe_peer, probe_peer_with_client,
+    spawn_announce_burst, spawn_multicast_listeners,
 };
 use identity::Identity;
 use protocol::{
@@ -30,7 +30,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use storage::{FavoritePeer, Settings, load_favorites, save_favorites};
 use tokio::sync::{mpsc, oneshot};
@@ -175,8 +175,10 @@ struct App {
     favorites: Vec<FavoritePeer>,
     shared: Arc<ServerShared>,
     server_cancel: CancellationToken,
+    multicast_cancel: CancellationToken,
     server_listening: bool,
     multicast_sockets: Vec<Arc<tokio::net::UdpSocket>>,
+    bound_ips: Vec<Ipv4Addr>,
     scan_seq: u64,
     scanning: bool,
     scan_done_tx: mpsc::UnboundedSender<u64>,
@@ -284,8 +286,10 @@ async fn async_main() -> Result<()> {
         favorites,
         shared,
         server_cancel: CancellationToken::new(),
+        multicast_cancel: CancellationToken::new(),
         server_listening: false,
         multicast_sockets: Vec::new(),
+        bound_ips: Vec::new(),
         scan_seq: 0,
         scanning: false,
         scan_done_tx,
@@ -327,6 +331,8 @@ async fn async_main() -> Result<()> {
 
     let mut stale_tick = tokio::time::interval(Duration::from_secs(15));
     stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_tick_wall = SystemTime::now();
+    let mut last_multicast_refresh = tokio::time::Instant::now();
 
     loop {
         let banner_expiry = app.next_banner_expiry();
@@ -373,6 +379,25 @@ async fn async_main() -> Result<()> {
                 }
             }
             _ = stale_tick.tick() => {
+                let now_wall = SystemTime::now();
+                let now_mono = tokio::time::Instant::now();
+                let wall_jumped = now_wall
+                    .duration_since(last_tick_wall)
+                    .map(|d| d > Duration::from_secs(30))
+                    .unwrap_or(false);
+                last_tick_wall = now_wall;
+
+                let ips_changed = local_lan_ipv4s() != app.bound_ips;
+                let idle_refresh =
+                    now_mono.saturating_duration_since(last_multicast_refresh) >= Duration::from_secs(120);
+                if ips_changed || wall_jumped {
+                    app.rebind_multicast(true);
+                    last_multicast_refresh = now_mono;
+                } else if idle_refresh {
+                    app.rebind_multicast(false);
+                    last_multicast_refresh = now_mono;
+                }
+
                 // Reclaim any abandoned receive session that stopped sending data.
                 app.shared.expire_stale_session().await;
                 // Quietly probe peers silent for >= PEER_LIVENESS_SECS instead of blindly
@@ -434,7 +459,15 @@ impl App {
             }
         }
 
+        self.rebind_multicast(true);
+    }
+
+    /// Rebind UDP multicast sockets without touching the HTTPS server or active transfers.
+    fn rebind_multicast(&mut self, announce: bool) {
+        self.multicast_cancel.cancel();
+        self.multicast_cancel = CancellationToken::new();
         let sockets = bind_multicast_sockets(self.settings.port);
+        self.bound_ips = local_lan_ipv4s();
         if !sockets.is_empty() {
             let shared_ref = Arc::clone(&self.shared);
             spawn_multicast_listeners(
@@ -443,17 +476,19 @@ impl App {
                 Arc::new(move || shared_ref.local_info()),
                 self.http_client.clone(),
                 self.peer_tx.clone(),
-                self.server_cancel.clone(),
+                self.multicast_cancel.clone(),
             );
-            self.scan_seq = self.scan_seq.wrapping_add(1);
-            spawn_announce_burst(
-                sockets.clone(),
-                self.shared.local_info(),
-                self.settings.port,
-                None,
-                self.scan_seq,
-                self.server_cancel.clone(),
-            );
+            if announce {
+                self.scan_seq = self.scan_seq.wrapping_add(1);
+                spawn_announce_burst(
+                    sockets.clone(),
+                    self.shared.local_info(),
+                    self.settings.port,
+                    None,
+                    self.scan_seq,
+                    self.multicast_cancel.clone(),
+                );
+            }
         }
         self.multicast_sockets = sockets;
     }
@@ -463,6 +498,7 @@ impl App {
             cancel.cancel();
         }
         self.shared.cancel_active().await;
+        self.multicast_cancel.cancel();
         self.server_cancel.cancel();
     }
 
@@ -714,8 +750,10 @@ impl App {
             "toggle_manual" => self.show_manual = !self.show_manual,
             "toggle_recent" => self.show_recent = !self.show_recent,
             "refresh_peers" => {
-                if !self.server_listening || self.multicast_sockets.is_empty() {
+                if !self.server_listening {
                     self.start_network().await;
+                } else {
+                    self.rebind_multicast(false);
                 }
                 self.scan_seq = self.scan_seq.wrapping_add(1);
                 self.scanning = true;
@@ -725,7 +763,7 @@ impl App {
                     self.settings.port,
                     Some(self.scan_done_tx.clone()),
                     self.scan_seq,
-                    self.server_cancel.clone(),
+                    self.multicast_cancel.clone(),
                 );
                 self.probe_favorites();
                 // Also re-probe currently known peers reusing the shared unpinned HTTP client.

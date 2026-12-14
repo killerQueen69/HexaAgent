@@ -98,6 +98,8 @@ pub fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
             }
         }
     }
+    ips.sort();
+    ips.dedup();
     ips
 }
 
