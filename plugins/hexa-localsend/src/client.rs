@@ -1,12 +1,12 @@
 //! Outbound LocalSend v2.1 client: walks files/folders, computes streaming SHA-256,
 //! negotiates `prepare-upload`, streams `upload`, supports mid-transfer `cancel`, and sends text.
 use crate::{
-    discovery::{LocalInfo, Peer, build_http_client},
+    discovery::{LocalInfo, Peer, build_http_client, build_upload_client},
     identity::Identity,
     protocol::{FileDto, PrepareUploadRequest, PrepareUploadResponse},
 };
 use anyhow::{Context, Result, bail};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -21,6 +21,9 @@ use tokio::{fs::File, sync::mpsc};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+const READ_BUFFER_BYTES: u64 = 1024 * 1024;
+const MAX_CONCURRENT_UPLOADS: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct QueuedFile {
@@ -128,6 +131,10 @@ pub async fn send_files(
             });
         }
         Err(err) => {
+            eprintln!(
+                "localsend send_files to {} ({}:{}) failed: {err:#}",
+                peer.alias, peer.ip, peer.port
+            );
             let _ = progress_tx.send(SendProgress::Failed(format!("{err:#}")));
         }
     }
@@ -143,7 +150,7 @@ async fn send_files_inner(
     progress_tx: &mpsc::UnboundedSender<SendProgress>,
 ) -> Result<usize> {
     let expected_fp = (peer.fingerprint.len() == 64).then(|| peer.fingerprint.clone());
-    let client = build_http_client(identity, expected_fp)?;
+    let client = build_upload_client(identity, expected_fp)?;
     let base = peer_base_url(peer);
 
     let mut dto_map = HashMap::new();
@@ -214,69 +221,117 @@ async fn send_files_inner(
         .filter_map(|id| by_id.get(id).map(|q| q.size))
         .sum();
     let sent_so_far = Arc::new(AtomicU64::new(0));
-    let mut uploaded = 0usize;
+    let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let tasks: Vec<(String, String, QueuedFile)> = prep
+        .files
+        .iter()
+        .filter_map(|(id, token)| {
+            by_id
+                .get(id)
+                .map(|q| (id.clone(), token.clone(), (*q).clone()))
+        })
+        .collect();
+    let total_files = tasks.len();
+    let session_id = prep.session_id.clone();
+    let client_ref = client.clone();
+    let base_ref = base.clone();
 
-    for (file_id, token) in &prep.files {
-        if cancel.is_cancelled() {
-            let _ = fire_cancel(&client, &base, &prep.session_id).await;
-            bail!("Cancelled");
-        }
-        let Some(q) = by_id.get(file_id) else {
-            continue;
-        };
-        let file = File::open(&q.path).await?;
-        let counter = Arc::clone(&sent_so_far);
-        let ptx = progress_tx.clone();
-        let name = q.display_name.clone();
-        let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let upload_res: Result<()> = futures_util::stream::iter(tasks)
+        .map(move |(file_id, token, q)| {
+            let counter = Arc::clone(&sent_so_far);
+            let last_emit = Arc::clone(&last_emit);
+            let ptx = progress_tx.clone();
+            let cancel = cancel.clone();
+            let session_id = session_id.clone();
+            let client = client_ref.clone();
+            let base = base_ref.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    bail!("Cancelled");
+                }
+                let file = File::open(&q.path)
+                    .await
+                    .with_context(|| format!("Cannot open {}", q.display_name))?;
+                let file_size = file
+                    .metadata()
+                    .await
+                    .with_context(|| format!("Cannot stat {}", q.display_name))?
+                    .len();
+                let file_sent = Arc::new(AtomicU64::new(0));
+                let file_sent_ref = Arc::clone(&file_sent);
+                let name = q.display_name.clone();
 
-        let buf_cap = (q.size as usize).clamp(4 * 1024, 256 * 1024);
-        let stream = ReaderStream::with_capacity(file, buf_cap).map_ok(move |chunk| {
-            let done =
-                counter.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-            if let Ok(mut ts) = last_emit.lock()
-                && ts.elapsed() >= Duration::from_millis(150)
-            {
-                *ts = Instant::now();
-                let _ = ptx.send(SendProgress::Transferring {
-                    file_name: name.clone(),
-                    sent_bytes: done,
-                    total_bytes,
+                let buf_cap = file_size.clamp(4 * 1024, READ_BUFFER_BYTES) as usize;
+                let stream = ReaderStream::with_capacity(file, buf_cap).map_ok(move |chunk| {
+                    let n = chunk.len() as u64;
+                    file_sent_ref.fetch_add(n, Ordering::Relaxed);
+                    let done = counter.fetch_add(n, Ordering::Relaxed) + n;
+                    if let Ok(mut ts) = last_emit.lock()
+                        && ts.elapsed() >= Duration::from_millis(150)
+                    {
+                        *ts = Instant::now();
+                        let _ = ptx.send(SendProgress::Transferring {
+                            file_name: name.clone(),
+                            sent_bytes: done,
+                            total_bytes,
+                        });
+                    }
+                    chunk
                 });
-            }
-            chunk
-        });
 
-        let query: String = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("sessionId", &prep.session_id)
-            .append_pair("fileId", file_id)
-            .append_pair("token", token)
-            .finish();
-        let upload_url = format!("{base}/api/localsend/v2/upload?{query}");
-        let up_fut = client
-            .post(&upload_url)
-            .header("Content-Length", q.size.to_string())
-            .body(reqwest::Body::wrap_stream(stream))
-            .send();
+                let query: String = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("sessionId", &session_id)
+                    .append_pair("fileId", &file_id)
+                    .append_pair("token", &token)
+                    .finish();
+                let upload_url = format!("{base}/api/localsend/v2/upload?{query}");
+                let up_fut = client
+                    .post(&upload_url)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("Content-Length", file_size.to_string())
+                    .body(reqwest::Body::wrap_stream(stream))
+                    .send();
 
-        let up_resp = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = fire_cancel(&client, &base, &prep.session_id).await;
-                bail!("Cancelled");
+                let up_resp = tokio::select! {
+                    _ = cancel.cancelled() => bail!("Cancelled"),
+                    r = up_fut => r.with_context(|| {
+                        format!(
+                            "upload request failed for {} ({}/{} bytes)",
+                            q.display_name,
+                            file_sent.load(Ordering::Relaxed),
+                            file_size
+                        )
+                    })?,
+                };
+                if !up_resp.status().is_success() {
+                    let status = up_resp.status().as_u16();
+                    let detail = up_resp.text().await.unwrap_or_default();
+                    let detail = detail.trim();
+                    if detail.is_empty() {
+                        bail!("Upload failed for {} with HTTP {status}", q.display_name);
+                    }
+                    bail!(
+                        "Upload failed for {} with HTTP {status}: {detail}",
+                        q.display_name
+                    );
+                }
+                Ok(())
             }
-            r = up_fut => r.context("upload request failed")?,
-        };
-        if !up_resp.status().is_success() {
-            let _ = fire_cancel(&client, &base, &prep.session_id).await;
-            bail!("Upload failed with HTTP {}", up_resp.status().as_u16());
-        }
-        uploaded += 1;
+        })
+        .buffer_unordered(MAX_CONCURRENT_UPLOADS)
+        .try_collect::<Vec<()>>()
+        .await
+        .map(|_| ());
+
+    if let Err(err) = upload_res {
+        let _ = fire_cancel(&client, &base, &prep.session_id).await;
+        return Err(err);
     }
-
     if cancel.is_cancelled() {
+        let _ = fire_cancel(&client, &base, &prep.session_id).await;
         bail!("Cancelled");
     }
-    Ok(uploaded)
+    Ok(total_files)
 }
 
 async fn fire_cancel(client: &reqwest::Client, base: &str, session_id: &str) -> Result<()> {

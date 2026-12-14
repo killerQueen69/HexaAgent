@@ -1,32 +1,23 @@
-use super::mic_icon;
+use super::app_icon;
 use crate::{
-    agent::{Command, MqttStatus, Status},
+    agent::{MqttStatus, Status},
     home_assistant::HaStatus,
-    plugins::{PluginSnapshot, protocol::PluginId},
-    privacy::MicState,
+    plugins::{
+        PluginSnapshot,
+        protocol::{PluginId, TrayIconState},
+    },
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     fs,
     path::Path,
 };
-use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuId, MenuItem, PredefinedMenuItem},
-};
+use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+#[cfg(not(target_os = "macos"))]
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-pub(super) fn mic_label(mic: MicState) -> &'static str {
-    match mic {
-        MicState::Enabled => "Microphone on",
-        MicState::Muted => "Microphones muted",
-        MicState::Mixed => "Some inputs muted",
-        MicState::Error => "Microphone control error",
-        MicState::Unknown => "Microphone state unknown",
-    }
-}
 pub(super) fn capture_names(capture: &crate::audio::Capture) -> String {
     capture
         .clients
@@ -43,20 +34,6 @@ fn usage_label(device: &str, capture: &crate::audio::Capture) -> String {
         None => format!("{device} use: unknown"),
     }
 }
-fn privacy_label(s: &Status) -> &'static str {
-    if s.locked {
-        "Door privacy: mic locked"
-    } else if s.ha_offline {
-        "Door privacy: paused (HA offline)"
-    } else if !s.door_protection {
-        "Door privacy: off"
-    } else if !s.fresh {
-        "Door privacy: syncing..."
-    } else {
-        "Door privacy: ready"
-    }
-}
-
 fn mqtt_has_error(status: MqttStatus) -> bool {
     matches!(
         status,
@@ -92,19 +69,15 @@ pub(super) fn ha_label(status: HaStatus) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TrayItem {
     MicUse,
-    MicPrivacy,
     Mqtt,
     HomeAssistant,
     CameraUse,
-    MicToggle,
 }
 
 impl TrayItem {
-    pub(super) const ALL: [Self; 6] = [
-        Self::MicToggle,
+    pub(super) const ALL: [Self; 4] = [
         Self::MicUse,
         Self::CameraUse,
-        Self::MicPrivacy,
         Self::Mqtt,
         Self::HomeAssistant,
     ];
@@ -112,11 +85,9 @@ impl TrayItem {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::MicUse => "Mic use",
-            Self::MicPrivacy => "Door privacy",
             Self::Mqtt => "MQTT status",
             Self::HomeAssistant => "Home Assistant status",
             Self::CameraUse => "Camera use",
-            Self::MicToggle => "Microphone mute toggle",
         }
     }
 
@@ -129,25 +100,18 @@ impl TrayItem {
 #[serde(default)]
 pub(super) struct Visibility {
     mic_use: bool,
-    mic_privacy: bool,
     mqtt: bool,
     home_assistant: bool,
     camera_use: bool,
-    mic_toggle: bool,
-    #[serde(default)]
-    plugins: BTreeMap<String, bool>,
 }
 
 impl Default for Visibility {
     fn default() -> Self {
         Self {
             mic_use: true,
-            mic_privacy: true,
             mqtt: false,
             home_assistant: false,
             camera_use: cfg!(any(target_os = "macos", windows, target_os = "linux")),
-            mic_toggle: true,
-            plugins: BTreeMap::new(),
         }
     }
 }
@@ -156,31 +120,19 @@ impl Visibility {
     pub(super) fn get(&self, item: TrayItem) -> bool {
         match item {
             TrayItem::MicUse => self.mic_use,
-            TrayItem::MicPrivacy => self.mic_privacy,
             TrayItem::Mqtt => self.mqtt,
             TrayItem::HomeAssistant => self.home_assistant,
             TrayItem::CameraUse => self.camera_use,
-            TrayItem::MicToggle => self.mic_toggle,
         }
     }
 
     pub(super) fn set(&mut self, item: TrayItem, shown: bool) {
         match item {
             TrayItem::MicUse => self.mic_use = shown,
-            TrayItem::MicPrivacy => self.mic_privacy = shown,
             TrayItem::Mqtt => self.mqtt = shown,
             TrayItem::HomeAssistant => self.home_assistant = shown,
             TrayItem::CameraUse => self.camera_use = shown,
-            TrayItem::MicToggle => self.mic_toggle = shown,
         }
-    }
-
-    pub(super) fn plugin_shown(&self, id: &PluginId) -> bool {
-        self.plugins.get(id.as_str()).copied().unwrap_or(true)
-    }
-
-    pub(super) fn set_plugin_shown(&mut self, id: &PluginId, shown: bool) {
-        self.plugins.insert(id.as_str().to_owned(), shown);
     }
 
     pub(super) fn load(path: &Path) -> Result<Self> {
@@ -227,72 +179,59 @@ fn format_plugin_tray_text(label: &str, right_label: Option<&str>) -> String {
 }
 
 pub(super) struct Indicator {
+    #[cfg(target_os = "macos")]
+    icon: MacStatusItem,
+    #[cfg(not(target_os = "macos"))]
     icon: TrayIcon,
     menu: Menu,
     capture: MenuItem,
-    privacy: MenuItem,
     mqtt: MenuItem,
     ha: MenuItem,
     camera_use: MenuItem,
     pub(super) open_log: MenuItem,
     pub(super) settings: MenuItem,
-    pub(super) mute_toggle: MenuItem,
     pub(super) quit: MenuItem,
     visibility: RefCell<Visibility>,
     error_rows: Cell<(bool, bool, bool)>,
+    icon_state: Cell<(TrayIconState, bool, bool)>,
     plugin_rows: RefCell<Vec<PluginTrayRow>>,
-}
-pub(super) fn can_mute(s: &Status) -> bool {
-    !s.locked && matches!(s.mic, MicState::Enabled | MicState::Mixed | MicState::Error)
-}
-
-pub(super) fn mute_toggle(s: &Status) -> (&'static str, Option<Command>) {
-    if s.mic == MicState::Muted {
-        (
-            "Unmute microphones",
-            s.can_unmute().then_some(Command::Unmute),
-        )
-    } else {
-        ("Mute microphones", can_mute(s).then_some(Command::Mute))
-    }
 }
 
 impl Indicator {
     pub(super) fn new(visibility: Visibility) -> Result<Self> {
         let menu = Menu::new();
         let capture = MenuItem::new("Mic use: unknown", false, None);
-        let privacy = MenuItem::new("Door privacy: syncing...", false, None);
         let mqtt = MenuItem::new("MQTT: checking status", false, None);
         let ha = MenuItem::new("HA: checking status", false, None);
         let camera_use = MenuItem::new("Camera use: unknown", false, None);
         let open_log = MenuItem::new("Open log", true, None);
         let settings = MenuItem::new("Settings", true, None);
-        let mute_toggle = MenuItem::new("Mute microphones", false, None);
-        let quit = MenuItem::new("Quit", false, None);
+        let quit = MenuItem::new("Quit", true, None);
+        #[cfg(target_os = "macos")]
+        let icon = {
+            let item = MacStatusItem::new(&menu, "HexaAgent", TrayIconState::Normal, false, false)?;
+            wake_macos();
+            item
+        };
+        #[cfg(not(target_os = "macos"))]
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("HexaAgent - checking microphone")
-            .with_icon(tray_icon(MicState::Unknown, false, false)?)
+            .with_tooltip("HexaAgent")
+            .with_icon(tray_icon(TrayIconState::Normal, false, false)?)
             .build()?;
-        #[cfg(target_os = "macos")]
-        {
-            detach_macos_tray_target(&icon);
-            wake_macos();
-        }
         let tray = Self {
             icon,
             menu,
             open_log,
             settings,
             capture,
-            privacy,
             mqtt,
             ha,
             camera_use,
-            mute_toggle,
             quit,
             visibility: RefCell::new(visibility.clone()),
             error_rows: Cell::new((false, false, false)),
+            icon_state: Cell::new((TrayIconState::Normal, false, false)),
             plugin_rows: RefCell::new(Vec::new()),
         };
         tray.rebuild_menu(&visibility, (false, false, false))?;
@@ -310,10 +249,17 @@ impl Indicator {
         visibility: &Visibility,
     ) -> Result<()> {
         *self.visibility.borrow_mut() = visibility.clone();
+        let plugin_icon = snapshots
+            .iter()
+            .filter(|s| s.has_capability("tray"))
+            .find_map(|s| s.tray_icon_state)
+            .unwrap_or(TrayIconState::Normal);
+        let (_, mic_active, camera_active) = self.icon_state.get();
+        self.refresh_icon(plugin_icon, mic_active, camera_active)?;
         let desired: Vec<(&PluginId, &crate::plugins::protocol::PluginTrayItem)> = snapshots
             .iter()
             .filter_map(|s| {
-                (s.has_capability("tray") && visibility.plugin_shown(&s.id))
+                s.has_capability("tray")
                     .then(|| s.tray_item.as_ref().map(|item| (&s.id, item)))
                     .flatten()
             })
@@ -392,15 +338,10 @@ impl Indicator {
         for position in (0..self.menu.items().len()).rev() {
             self.menu.remove_at(position);
         }
-        if visibility.get(TrayItem::MicToggle) {
-            self.menu.append(&self.mute_toggle)?;
-            self.menu.append(&PredefinedMenuItem::separator())?;
-        }
         let mut has_status = false;
         for (shown, row) in [
             (visibility.get(TrayItem::MicUse), &self.capture),
             (visibility.get(TrayItem::CameraUse), &self.camera_use),
-            (visibility.get(TrayItem::MicPrivacy), &self.privacy),
             (visibility.get(TrayItem::Mqtt) || mqtt_err, &self.mqtt),
             (visibility.get(TrayItem::HomeAssistant) || ha_err, &self.ha),
         ] {
@@ -439,87 +380,78 @@ impl Indicator {
     pub(super) fn update(
         &self,
         s: &Status,
-        old: Option<&Status>,
+        _old: Option<&Status>,
         visibility: &Visibility,
     ) -> Result<()> {
+        let mic_active = s.capture.in_use() == Some(true);
         let camera_active = s.camera.in_use() == Some(true);
-        if old.is_none_or(|old| {
-            s.mic != old.mic
-                || s.capture_active != old.capture_active
-                || camera_active != (old.camera.in_use() == Some(true))
-        }) {
-            self.set_icon(s.mic, s.capture_active, camera_active)?;
-        }
-        let mic = mic_label(s.mic);
+        let (plugin_icon, _, _) = self.icon_state.get();
+        self.refresh_icon(plugin_icon, mic_active, camera_active)?;
         let capture = usage_label("Mic", &s.capture);
         self.capture.set_text(&capture);
-        self.privacy.set_text(privacy_label(s));
         self.mqtt.set_text(mqtt_label(s.mqtt));
         self.ha.set_text(ha_label(s.ha));
         self.camera_use.set_text(usage_label("Camera", &s.camera));
         let errors = (
             mqtt_has_error(s.mqtt),
-            ha_has_error(s.ha) || s.ha_offline,
-            mqtt_has_error(s.mqtt)
-                || ha_has_error(s.ha)
-                || s.ha_offline
-                || s.mic == MicState::Error,
+            ha_has_error(s.ha),
+            mqtt_has_error(s.mqtt) || ha_has_error(s.ha),
         );
         if errors != self.error_rows.get() {
             self.rebuild_menu(visibility, errors)?;
         }
-        let (label, command) = mute_toggle(s);
-        self.mute_toggle.set_text(label);
-        self.mute_toggle.set_enabled(command.is_some());
-        self.quit.set_enabled(s.can_quit());
+        self.quit.set_enabled(true);
         #[cfg(target_os = "macos")]
         self.align_macos_plugin_rows();
-        if visibility.get(TrayItem::MicUse) && s.mic == MicState::Enabled {
+        if visibility.get(TrayItem::MicUse) {
             self.set_status(&capture, "")?;
         } else {
-            self.set_status(
-                mic,
-                if visibility.get(TrayItem::MicUse) {
-                    &capture
-                } else {
-                    ""
-                },
-            )?;
+            self.set_status("Ready", "")?;
         }
         Ok(())
     }
-    fn set_icon(&self, state: MicState, capture_active: bool, camera_active: bool) -> Result<()> {
-        self.icon
-            .set_icon(Some(tray_icon(state, capture_active, camera_active)?))?;
+    fn refresh_icon(
+        &self,
+        state: TrayIconState,
+        mic_active: bool,
+        camera_active: bool,
+    ) -> Result<()> {
+        let next = (state, mic_active, camera_active);
+        if next != self.icon_state.get() {
+            #[cfg(target_os = "macos")]
+            self.icon.set_icon(state, mic_active, camera_active)?;
+            #[cfg(not(target_os = "macos"))]
+            self.icon
+                .set_icon(Some(tray_icon(state, mic_active, camera_active)?))?;
+            self.icon_state.set(next);
+        }
         Ok(())
     }
-    fn set_status(&self, mic: &str, detail: &str) -> Result<()> {
-        self.icon.set_tooltip(Some(if detail.is_empty() {
-            format!("HexaAgent | {mic}")
+    fn set_status(&self, title: &str, detail: &str) -> Result<()> {
+        let tooltip = if detail.is_empty() {
+            format!("HexaAgent | {title}")
         } else {
-            format!("HexaAgent | {mic} | {detail}")
-        }))?;
+            format!("HexaAgent | {title} | {detail}")
+        };
+        #[cfg(target_os = "macos")]
+        self.icon.set_tooltip(&tooltip);
+        #[cfg(not(target_os = "macos"))]
+        self.icon.set_tooltip(Some(tooltip))?;
         Ok(())
     }
     pub(super) fn indicator_failed(&self) {
-        let _ = self.set_icon(MicState::Error, false, false);
+        let _ = self.refresh_icon(TrayIconState::Error, false, false);
         let _ = self.set_status("Indicator error", "Open log for details");
-        self.privacy
-            .set_text("Indicator error — open log for details");
-        self.mute_toggle.set_enabled(false);
-        self.quit.set_enabled(false);
+        self.quit.set_enabled(true);
         let vis = self.visibility.borrow().clone();
         let _ = self.rebuild_menu(&vis, (false, false, true));
     }
     pub(super) fn failed(&self) {
-        let _ = self.set_icon(MicState::Error, false, false);
-        self.privacy
-            .set_text("Door privacy stopped — open log for details");
+        let _ = self.refresh_icon(TrayIconState::Error, false, false);
         self.capture.set_text("Mic use: unknown");
         self.mqtt.set_text("MQTT: stopped");
         self.ha.set_text("HA: stopped");
         self.camera_use.set_text("Camera use: unknown");
-        self.mute_toggle.set_enabled(false);
         self.quit.set_enabled(true);
         let _ = self.set_status("HexaAgent stopped", "Open log for details");
         let vis = self.visibility.borrow().clone();
@@ -534,12 +466,10 @@ impl Indicator {
         align_macos_menu_right_labels(&self.menu, &rows);
     }
 }
-fn tray_icon(state: MicState, capture_active: bool, camera_active: bool) -> Result<Icon> {
-    Ok(Icon::from_rgba(
-        mic_icon::tray_rgba(state, capture_active, camera_active),
-        mic_icon::SIZE,
-        mic_icon::SIZE,
-    )?)
+#[cfg(not(target_os = "macos"))]
+fn tray_icon(state: TrayIconState, mic_active: bool, camera_active: bool) -> Result<Icon> {
+    let (rgba, width, height) = app_icon::tray_rgba(state, mic_active, camera_active)?;
+    Ok(Icon::from_rgba(rgba, width, height)?)
 }
 #[cfg(target_os = "macos")]
 fn align_macos_menu_right_labels(menu: &Menu, rows: &[PluginTrayRow]) {
@@ -553,7 +483,7 @@ fn align_macos_menu_right_labels(menu: &Menu, rows: &[PluginTrayRow]) {
     use tray_icon::menu::ContextMenu;
 
     const NS_TEXT_ALIGNMENT_RIGHT: isize = 2;
-    const MENU_CONTENT_INSET: f64 = 34.0;
+    const ATTRIBUTED_TITLE_SLACK: f64 = 2.0;
 
     let ns_menu = menu.ns_menu() as *mut AnyObject;
     if ns_menu.is_null() {
@@ -564,8 +494,9 @@ fn align_macos_menu_right_labels(menu: &Menu, rows: &[PluginTrayRow]) {
     let empty_dict = NSDictionary::<NSString, AnyObject>::new();
 
     // SAFETY: Called on main thread; `ns_menu` is a live `NSMenu` owned by `menu`. Bounds are
-    // checked via `numberOfItems` before `itemAtIndex:`. Clearing `attributedTitle` before calling
-    // `[ns_menu size]` measures the natural menu width so the right tab aligns with the divider.
+    // checked via `numberOfItems` before `itemAtIndex:`. Width is measured directly from item
+    // titles instead of calling `[ns_menu size]`/`[ns_menu update]`, which forces off-screen menu
+    // realization on macOS and breaks opening `NSStatusItem.menu` on secondary displays.
     unsafe {
         let count: isize = msg_send![ns_menu, numberOfItems];
         let nil: *const AnyObject = std::ptr::null();
@@ -596,9 +527,25 @@ fn align_macos_menu_right_labels(menu: &Menu, rows: &[PluginTrayRow]) {
         else {
             return;
         };
-        let _: () = msg_send![ns_menu, update];
-        let menu_size: CGSize = msg_send![ns_menu, size];
         let font_attrs = NSDictionary::<NSString, AnyObject>::from_slices(&[&*font_key], &[&*font]);
+        let mut max_text_width: f64 = 0.0;
+        for i in 0..count {
+            let item: *mut AnyObject = msg_send![ns_menu, itemAtIndex: i];
+            if item.is_null() {
+                continue;
+            }
+            let is_sep: bool = msg_send![item, isSeparatorItem];
+            if is_sep {
+                continue;
+            }
+            let title: Option<Retained<NSString>> = msg_send![item, title];
+            if let Some(title) = title {
+                let sz: CGSize = msg_send![&*title, sizeWithAttributes: &*font_attrs];
+                if sz.width > max_text_width {
+                    max_text_width = sz.width;
+                }
+            }
+        }
 
         for row in rows {
             let Some(idx) = row.menu_index else {
@@ -621,7 +568,7 @@ fn align_macos_menu_right_labels(menu: &Menu, rows: &[PluginTrayRow]) {
             }
             let min_text = NSString::from_str(&format!("{}  {right}", row.label));
             let min_size: CGSize = msg_send![&*min_text, sizeWithAttributes: &*font_attrs];
-            let tab_loc = (menu_size.width - MENU_CONTENT_INSET).max(min_size.width);
+            let tab_loc = (max_text_width - ATTRIBUTED_TITLE_SLACK).max(min_size.width);
 
             let tab_alloc: Allocated<AnyObject> = msg_send![class!(NSTextTab), alloc];
             let tab: Retained<AnyObject> = msg_send![
@@ -648,29 +595,107 @@ fn align_macos_menu_right_labels(menu: &Menu, rows: &[PluginTrayRow]) {
     }
 }
 #[cfg(target_os = "macos")]
-fn detach_macos_tray_target(icon: &TrayIcon) {
-    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
-    use objc2_foundation::NSArray;
+struct MacStatusItem {
+    status_item: objc2::rc::Retained<objc2::runtime::AnyObject>,
+}
 
-    let Some(status_item) = icon.ns_status_item() else {
-        return;
-    };
-    // SAFETY: Called on the main thread right after `TrayIconBuilder::build`. `status_item` is a
-    // live `NSStatusItem`, and `button` / `subviews` are standard AppKit accessors. Removing
-    // `tray-icon`'s `TaoTrayTarget` overlay view lets `NSStatusBarButton` handle clicks natively
-    // instead of forwarding via `performClick:nil`, so the menu opens on non-main displays too.
-    unsafe {
-        let button: *mut AnyObject = msg_send![&*status_item, button];
-        if button.is_null() {
-            return;
+#[cfg(target_os = "macos")]
+impl MacStatusItem {
+    fn new(
+        menu: &Menu,
+        tooltip: &str,
+        state: TrayIconState,
+        mic_active: bool,
+        camera_active: bool,
+    ) -> Result<Self> {
+        use anyhow::Context;
+        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        use tray_icon::menu::ContextMenu;
+
+        const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
+
+        // SAFETY: Called on the main thread; creates a standard AppKit `NSStatusItem` with no
+        // custom subviews so `NSStatusBarButton` handles clicks natively across all displays/Spaces.
+        let status_item: Retained<AnyObject> = unsafe {
+            let bar: *mut AnyObject = msg_send![class!(NSStatusBar), systemStatusBar];
+            let item: Option<Retained<AnyObject>> =
+                msg_send![bar, statusItemWithLength: NS_VARIABLE_STATUS_ITEM_LENGTH];
+            item.context("NSStatusBar.systemStatusBar returned nil status item")?
+        };
+        let this = Self { status_item };
+        this.set_icon(state, mic_active, camera_active)?;
+        this.set_tooltip(tooltip);
+        let ns_menu = menu.ns_menu() as *mut AnyObject;
+        if !ns_menu.is_null() {
+            // SAFETY: `status_item` and `ns_menu` are live AppKit objects on the main thread.
+            unsafe {
+                let _: () = msg_send![&*this.status_item, setMenu: ns_menu];
+            }
         }
-        let subviews: Retained<NSArray<AnyObject>> = msg_send![button, subviews];
-        let targets: Vec<Retained<AnyObject>> = subviews
-            .iter()
-            .filter(|view| view.class().name() == c"TaoTrayTarget")
-            .collect();
-        for view in targets {
-            let _: () = msg_send![&*view, removeFromSuperview];
+        Ok(this)
+    }
+
+    fn set_icon(&self, state: TrayIconState, mic_active: bool, camera_active: bool) -> Result<()> {
+        use anyhow::Context;
+        use objc2::{AnyThread, msg_send, runtime::AnyObject};
+        use objc2_app_kit::NSImage;
+        use objc2_foundation::{NSData, NSSize};
+
+        let (rgba, width, height) = app_icon::tray_rgba(state, mic_active, camera_active)?;
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&rgba)?;
+        }
+        let icon_height: f64 = 18.0;
+        let icon_width: f64 = (width as f64) / (height as f64 / icon_height);
+        let data = NSData::with_bytes(&png_bytes);
+        let image = NSImage::initWithData(NSImage::alloc(), &data)
+            .context("NSImage::initWithData failed")?;
+        image.setSize(NSSize::new(icon_width, icon_height));
+        image.setTemplate(false);
+
+        // SAFETY: `status_item` is a live `NSStatusItem` on the main thread; `button` and
+        // `setImage:` are standard AppKit methods.
+        unsafe {
+            let button: *mut AnyObject = msg_send![&*self.status_item, button];
+            if !button.is_null() {
+                let _: () = msg_send![button, setImage: &*image];
+            }
+        }
+        Ok(())
+    }
+
+    fn set_tooltip(&self, tooltip: &str) {
+        use objc2::{msg_send, runtime::AnyObject};
+        use objc2_foundation::NSString;
+
+        let text = NSString::from_str(tooltip);
+        // SAFETY: `status_item` is a live `NSStatusItem` on the main thread; `button` and
+        // `setToolTip:` are standard AppKit methods.
+        unsafe {
+            let button: *mut AnyObject = msg_send![&*self.status_item, button];
+            if !button.is_null() {
+                let _: () = msg_send![button, setToolTip: &*text];
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacStatusItem {
+    fn drop(&mut self) {
+        use objc2::{class, msg_send, runtime::AnyObject};
+
+        // SAFETY: Removes the owned `NSStatusItem` from the shared system status bar on main thread.
+        unsafe {
+            let bar: *mut AnyObject = msg_send![class!(NSStatusBar), systemStatusBar];
+            if !bar.is_null() {
+                let _: () = msg_send![bar, removeStatusItem: &*self.status_item];
+            }
         }
     }
 }
@@ -698,20 +723,16 @@ mod tests {
     #[test]
     fn usage_labels_format_active_clients() {
         let capture = Status {
-            mic: MicState::Enabled,
-            capture_active: true,
             capture: crate::audio::Capture {
                 clients: [Some("Discord".into())].into(),
                 complete: true,
             },
             ..Status::default()
         };
-        let muted = Status {
-            mic: MicState::Muted,
-            capture_active: false,
-            ..capture.clone()
-        };
-        assert_eq!(usage_label("Mic", &muted.capture), "Mic in use by Discord");
+        assert_eq!(
+            usage_label("Mic", &capture.capture),
+            "Mic in use by Discord"
+        );
         assert_eq!(
             usage_label("Camera", &capture.capture),
             "Camera in use by Discord"
@@ -721,7 +742,6 @@ mod tests {
     #[test]
     fn idle_usage_label_reports_idle() {
         let idle = Status {
-            mic: MicState::Enabled,
             capture: crate::audio::Capture {
                 complete: true,
                 ..Default::default()
@@ -729,54 +749,6 @@ mod tests {
             ..Status::default()
         };
         assert_eq!(usage_label("Mic", &idle.capture), "Mic use: idle");
-    }
-
-    #[test]
-    fn mute_toggle_offers_one_action_and_respects_privacy() {
-        let mut s = Status {
-            mic: MicState::Enabled,
-            mqtt: MqttStatus::Connected,
-            fresh: true,
-            ..Status::default()
-        };
-        assert!(matches!(
-            mute_toggle(&s),
-            ("Mute microphones", Some(Command::Mute))
-        ));
-        s.mic = MicState::Muted;
-        assert!(matches!(
-            mute_toggle(&s),
-            ("Unmute microphones", Some(Command::Unmute))
-        ));
-        // Unconfirmed door state (fresh == false, unlocked) still allows manual unmute/quit.
-        s.fresh = false;
-        assert!(matches!(
-            mute_toggle(&s),
-            ("Unmute microphones", Some(Command::Unmute))
-        ));
-        assert!(s.can_quit());
-        s.fresh = true;
-        s.locked = true;
-        assert!(matches!(mute_toggle(&s), ("Unmute microphones", None)));
-        assert!(!s.can_quit());
-        s.locked = false;
-        s.mic = MicState::Mixed;
-        assert!(matches!(
-            mute_toggle(&s),
-            ("Mute microphones", Some(Command::Mute))
-        ));
-        s.mic = MicState::Unknown;
-        assert!(matches!(mute_toggle(&s), ("Mute microphones", None)));
-
-        s.mic = MicState::Muted;
-        s.mqtt = MqttStatus::Unreachable;
-        s.fresh = false;
-        s.door_protection = false;
-        assert!(matches!(
-            mute_toggle(&s),
-            ("Unmute microphones", Some(Command::Unmute))
-        ));
-        assert!(s.can_quit());
     }
 
     #[cfg(target_os = "macos")]
@@ -789,19 +761,13 @@ mod tests {
         assert!(!visibility.get(TrayItem::Mqtt));
         assert!(!visibility.get(TrayItem::HomeAssistant));
         visibility.set(TrayItem::Mqtt, true);
-        visibility.set(TrayItem::MicToggle, false);
         visibility.set(TrayItem::CameraUse, false);
-        let pid = PluginId::parse("hexaflow").unwrap();
-        assert!(visibility.plugin_shown(&pid));
-        visibility.set_plugin_shown(&pid, false);
         visibility.save(&path)?;
         let restored = Visibility::load(&path)?;
         assert!(!restored.get(TrayItem::HomeAssistant));
-        assert!(!restored.get(TrayItem::MicToggle));
         assert!(!restored.get(TrayItem::CameraUse));
         assert!(restored.get(TrayItem::Mqtt));
         assert!(restored.get(TrayItem::MicUse));
-        assert!(!restored.plugin_shown(&pid));
         assert!(!path.exists());
         Ok(())
     }

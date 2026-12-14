@@ -87,7 +87,6 @@ impl Group {
     pub fn entities(self) -> &'static [(Entity, &'static str)] {
         match self {
             Self::MicCamera => &[
-                (Entity::Microphone, "Microphone switch"),
                 (Entity::MicrophoneUse, "Microphone use (shares app names)"),
                 (Entity::CameraUse, "Camera use (shares app names)"),
             ],

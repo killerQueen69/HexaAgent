@@ -7,9 +7,8 @@ use super::plugin_page::{PluginPageState, paint_plugin_viewport, tone_to_badge};
 use super::rows::tray_location;
 use super::{
     Action, COMMANDS_PER_PAGE, FOOTER_HEIGHT, LEFT, PLUGIN_VIEWPORT_BOTTOM_PAD,
-    PLUGIN_VIEWPORT_TOP, Page, RIGHT, ROW_TOP_SETTINGS, SHORTCUTS_LIST_GAP, SHORTCUTS_PER_PAGE,
-    STATUS_BAR_HEIGHT, STATUS_BAR_TOP, TAB_HEIGHT, TABS_TOP, View, W, WELCOME_HELP_GAP,
-    WELCOME_HELP_LINE_HEIGHT,
+    PLUGIN_VIEWPORT_TOP, Page, RIGHT, ROW_TOP_SETTINGS, SHORTCUTS_PER_PAGE, STATUS_BAR_HEIGHT,
+    STATUS_BAR_TOP, TAB_HEIGHT, TABS_TOP, View, W, WELCOME_HELP_GAP, WELCOME_HELP_LINE_HEIGHT,
 };
 
 pub(super) struct PaintInput<'a> {
@@ -54,14 +53,6 @@ pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>, plugin_ui: &mut Plugi
             "Customize entities",
             "Choose which entity groups appear in Home Assistant.",
         ),
-        Page::SetupPrivacy => (
-            "Door privacy",
-            "Choose what happens when your Home Assistant door sensor opens.",
-        ),
-        Page::FocusTargets { .. } => (
-            "Desktop switch target",
-            "Choose where to switch when the door opens.",
-        ),
         Page::Finish => (
             "Permissions & finish",
             "Review system access. HexaAgent lives in the menu bar or system tray.",
@@ -69,7 +60,7 @@ pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>, plugin_ui: &mut Plugi
         _ => ("HexaAgent Settings", ""),
     };
     if let Some(step) = page.onboarding_step() {
-        p.step_progress(LEFT, 16, RIGHT - LEFT, step, 4);
+        p.step_progress(LEFT, 16, RIGHT - LEFT, step, 3);
         p.text(LEFT, 38, heading, 2, pal.ink);
         if !subtitle.is_empty() {
             p.text_sized(LEFT, 70, subtitle, BODY_PX, false, pal.muted);
@@ -167,90 +158,52 @@ pub(super) fn paint(p: &mut Canvas, input: PaintInput<'_>, plugin_ui: &mut Plugi
         paint_plugin_viewport(p, plugin_ui, plugin, viewport_top, viewport_bottom);
     }
     let row_start = page.row_top();
-    if page == Page::Shortcuts {
-        let pinned_h = rows.first().map_or(0, |r| r.height(page, 0));
-        if pinned_h > 0 {
-            p.card(
-                [LEFT, row_start, RIGHT - LEFT, pinned_h],
-                8,
-                pal.border,
-                pal.surface,
-            );
-        }
-        let section_y = row_start + pinned_h + 11;
-        p.text_bold(
-            LEFT + 2,
-            section_y,
-            "Home Assistant shortcuts",
+    let total_rows_h: u32 = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row.height(page, i))
+        .sum();
+    if total_rows_h > 0 {
+        p.card(
+            [LEFT, row_start, RIGHT - LEFT, total_rows_h],
+            8,
+            pal.border,
+            pal.surface,
+        );
+    }
+    if page == Page::Shortcuts && view.ha_bindings.len() > SHORTCUTS_PER_PAGE {
+        let page_num = view.shortcuts_offset / SHORTCUTS_PER_PAGE + 1;
+        let total_pages = view.ha_bindings.len().div_ceil(SHORTCUTS_PER_PAGE);
+        let label = format!("Page {page_num} of {total_pages}");
+        let label_w = measure_text(&label, SMALL_PX, false);
+        p.text_sized(
+            RIGHT - 2 - label_w,
+            row_start + total_rows_h + 8,
+            &label,
             SMALL_PX,
+            false,
             pal.muted,
         );
-        if view.ha_bindings.len() > SHORTCUTS_PER_PAGE {
-            let page_num = view.shortcuts_offset / SHORTCUTS_PER_PAGE + 1;
-            let total_pages = view.ha_bindings.len().div_ceil(SHORTCUTS_PER_PAGE);
-            let label = format!("Page {page_num} of {total_pages}");
-            let label_w = measure_text(&label, SMALL_PX, false);
-            p.text_sized(
-                RIGHT - 2 - label_w,
-                section_y,
-                &label,
-                SMALL_PX,
-                false,
-                pal.muted,
-            );
-        }
-        let rest_start = row_start + pinned_h + SHORTCUTS_LIST_GAP;
-        let rest_h: u32 = rows
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, row)| row.height(page, i))
-            .sum();
-        if rest_h > 0 {
-            p.card(
-                [LEFT, rest_start, RIGHT - LEFT, rest_h],
-                8,
-                pal.border,
-                pal.surface,
-            );
-        }
-    } else {
-        let total_rows_h: u32 = rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| row.height(page, i))
-            .sum();
-        if total_rows_h > 0 {
-            p.card(
-                [LEFT, row_start, RIGHT - LEFT, total_rows_h],
-                8,
-                pal.border,
-                pal.surface,
-            );
-        }
-        if page == Page::Commands && view.commands.len() > COMMANDS_PER_PAGE {
-            let page_num = view.commands_offset / COMMANDS_PER_PAGE + 1;
-            let total_pages = view.commands.len().div_ceil(COMMANDS_PER_PAGE);
-            let label = format!("Page {page_num} of {total_pages}");
-            let label_w = measure_text(&label, SMALL_PX, false);
-            p.text_sized(
-                RIGHT - 2 - label_w,
-                row_start + total_rows_h + 8,
-                &label,
-                SMALL_PX,
-                false,
-                pal.muted,
-            );
-        }
+    }
+    if page == Page::Commands && view.commands.len() > COMMANDS_PER_PAGE {
+        let page_num = view.commands_offset / COMMANDS_PER_PAGE + 1;
+        let total_pages = view.commands.len().div_ceil(COMMANDS_PER_PAGE);
+        let label = format!("Page {page_num} of {total_pages}");
+        let label_w = measure_text(&label, SMALL_PX, false);
+        p.text_sized(
+            RIGHT - 2 - label_w,
+            row_start + total_rows_h + 8,
+            &label,
+            SMALL_PX,
+            false,
+            pal.muted,
+        );
     }
     let mut y = row_start;
     for (index, row) in rows.into_iter().enumerate() {
-        if page == Page::Shortcuts && index == 1 {
-            y += SHORTCUTS_LIST_GAP;
-        }
         let row_height = row.height(page, index);
         let next_row = y + row_height;
-        if index > 0 && !(page == Page::Shortcuts && index == 1) {
+        if index > 0 {
             p.rect(LEFT + 14, y, RIGHT - LEFT - 28, 1, pal.border);
         }
         let mut text_edge = buttons

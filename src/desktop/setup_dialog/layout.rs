@@ -1,16 +1,16 @@
 //! Control geometry and hit-target layout for setup/settings pages.
 use super::super::dialog_canvas::{ButtonKind, SMALL_PX, TOGGLE_W, button_width, measure_text};
-use super::super::focus_target::Kind;
 use super::{
     Action, BUTTON_HEIGHT, COMMANDS_PER_PAGE, FOOTER_HEIGHT, LEFT, NotificationState, OptionButton,
-    Page, RIGHT, ROW_TOP_SETTINGS, SHORTCUTS_LIST_GAP, SHORTCUTS_PER_PAGE, STATUS_BAR_HEIGHT,
-    STATUS_BAR_TOP, TABS, TABS_TOP, TARGETS_PER_PAGE, View,
+    Page, RIGHT, ROW_TOP_SETTINGS, SHORTCUTS_PER_PAGE, STATUS_BAR_HEIGHT, STATUS_BAR_TOP, TABS,
+    TABS_TOP, View,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ButtonStyle {
     Button(ButtonKind),
     Tab(bool),
+    #[allow(dead_code)]
     Segment(bool),
     Toggle(bool),
 }
@@ -66,13 +66,9 @@ fn row_toggle_state(action: Action) -> Option<bool> {
         | Action::SetNotifications(next)
         | Action::SetNotificationCategory(_, next)
         | Action::SetNotificationSound(next)
-        | Action::SetDoorProtection(next)
-        | Action::SetMicOverride(next)
-        | Action::SetRestoreFocus(next)
         | Action::SetCommandExposed(_, next)
         | Action::SetHaShortcutNotify(_, next)
-        | Action::SetPluginEnabled(_, next)
-        | Action::ShowPluginTray(_, next) => Some(!next),
+        | Action::SetPluginEnabled(_, next) => Some(!next),
         Action::ShowTrayItem(item, next) if !item.shows_on_error() => Some(!next),
         _ => None,
     }
@@ -132,38 +128,6 @@ fn push_header_and_tabs(buttons: &mut Vec<Button>, view: &View, page: Page) {
             x += width + gap;
         }
     }
-    if let Page::FocusTargets {
-        setup,
-        kind: active_kind,
-        ..
-    } = page
-    {
-        let mut x = LEFT;
-        for (kind, label) in [
-            (Kind::App, "Apps"),
-            (Kind::Window, "Windows"),
-            (Kind::Display, "Displays"),
-        ] {
-            let width = button_width(label, 28);
-            buttons.push(
-                Button::row(
-                    (
-                        label,
-                        Action::Navigate(Page::FocusTargets {
-                            setup,
-                            kind,
-                            offset: 0,
-                        }),
-                    ),
-                    74,
-                    x,
-                    width,
-                )
-                .with_style(ButtonStyle::Segment(kind == active_kind)),
-            );
-            x += width + 8;
-        }
-    }
 }
 
 fn push_row_buttons(buttons: &mut Vec<Button>, view: &View, page: Page) {
@@ -196,9 +160,6 @@ fn push_row_buttons(buttons: &mut Vec<Button>, view: &View, page: Page) {
     }
     let mut row_top = page.row_top();
     for (index, row) in view.rows(page).into_iter().enumerate() {
-        if page == Page::Shortcuts && index == 1 {
-            row_top += SHORTCUTS_LIST_GAP;
-        }
         let row_height = row.height(page, index);
         let y = row_top + (row_height - BUTTON_HEIGHT) / 2;
         row_top += row_height;
@@ -256,74 +217,11 @@ fn push_footer_buttons(buttons: &mut Vec<Button>, view: &View, page: Page, heigh
     let previous = match page {
         Page::SetupExposure { custom: false } => Some(Page::Welcome),
         Page::SetupExposure { custom: true } => Some(Page::SetupExposure { custom: false }),
-        Page::SetupPrivacy => Some(Page::SetupExposure { custom: false }),
-        Page::Finish => Some(Page::SetupPrivacy),
+        Page::Finish => Some(Page::SetupExposure { custom: false }),
         _ => None,
     };
     let footer = height - FOOTER_HEIGHT;
     let y = footer + 15;
-    if let Page::FocusTargets {
-        setup,
-        kind,
-        offset,
-    } = page
-    {
-        let back = if setup {
-            Page::SetupPrivacy
-        } else {
-            Page::Microphone
-        };
-        buttons.push(Button::row(("Back", Action::Navigate(back)), y, LEFT, 80));
-        #[cfg(target_os = "macos")]
-        if matches!(&view.focus_targets, Some(Err(_))) {
-            let width = button_width("Open Privacy settings", 26);
-            buttons.push(Button::row(
-                ("Open Privacy settings", Action::MediaPermissionSettings),
-                y,
-                LEFT + 90,
-                width,
-            ));
-        }
-        if offset > 0 {
-            buttons.push(Button::row(
-                (
-                    "Previous",
-                    Action::Navigate(Page::FocusTargets {
-                        setup,
-                        kind,
-                        offset: offset - TARGETS_PER_PAGE,
-                    }),
-                ),
-                y,
-                RIGHT - 292,
-                90,
-            ));
-        }
-        if view.targets(kind).nth(offset + TARGETS_PER_PAGE).is_some() {
-            buttons.push(Button::row(
-                (
-                    "Next",
-                    Action::Navigate(Page::FocusTargets {
-                        setup,
-                        kind,
-                        offset: offset + TARGETS_PER_PAGE,
-                    }),
-                ),
-                y,
-                RIGHT - 192,
-                86,
-            ));
-        }
-        if view.focus_targets.is_some() {
-            buttons.push(Button::row(
-                ("Refresh", Action::ChooseFocusTarget),
-                y,
-                RIGHT - 96,
-                96,
-            ));
-        }
-        return;
-    }
     let mut left_x = LEFT;
     if let Some(previous) = previous {
         buttons.push(Button::row(
@@ -510,8 +408,7 @@ fn push_footer_buttons(buttons: &mut Vec<Button>, view: &View, page: Page, heigh
             Action::Navigate(Page::SetupExposure { custom: false }),
             true,
         ),
-        Page::SetupExposure { .. } => ("Continue", Action::Navigate(Page::SetupPrivacy), true),
-        Page::SetupPrivacy => ("Continue", Action::Navigate(Page::Finish), true),
+        Page::SetupExposure { .. } => ("Continue", Action::Navigate(Page::Finish), true),
         Page::Finish => ("Finish setup", Action::FinishSetup, true),
         _ => ("Close", Action::Close, false),
     };

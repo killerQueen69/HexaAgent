@@ -1,33 +1,23 @@
 //! Home Assistant door-sensor state machine and privacy-lock policy.
-use super::Message;
 use crate::{
-    home_assistant::{DoorState, DoorWatch, FocusTarget, HaStatus, Settings as HaSettings},
+    ha::{DoorState, DoorWatch, HaCredentials, HaStatus},
     privacy::Privacy,
 };
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-pub(crate) enum DoorFocus {
-    Open { target: FocusTarget, restore: bool },
-    Closed,
-    Reset,
-}
-
-pub(super) struct Door {
-    pub(super) generation: u64,
+pub struct Door {
+    pub generation: u64,
     watch: Option<DoorWatch>,
-    pub(super) state: DoorState,
-    pub(super) ha: HaStatus,
-    pub(super) release_at: Option<Instant>,
-    pub(super) mic_released: bool,
+    pub state: DoorState,
+    pub ha: HaStatus,
+    pub release_at: Option<Instant>,
+    pub mic_released: bool,
     request: u64,
-    pub(super) pending_enable: Option<u64>,
+    pub pending_enable: Option<u64>,
 }
 
 impl Door {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             generation: 0,
             watch: None,
@@ -40,41 +30,51 @@ impl Door {
         }
     }
 
-    pub(super) fn restart(
+    pub fn restart<F>(
         &mut self,
-        settings: &HaSettings,
-        watch: bool,
+        creds: &HaCredentials,
+        door_entity: Option<&str>,
+        protected: bool,
         suspended: bool,
-        tx: &mpsc::Sender<Message>,
-    ) {
+        on_update: F,
+    ) where
+        F: Fn(u64, DoorState, HaStatus) + Send + 'static,
+    {
         self.watch = None;
         self.revoke_override();
         self.generation = self.generation.wrapping_add(1);
         self.observe(DoorState::Unknown, Instant::now());
-        if settings.configured() {
-            self.ha = HaStatus::Connecting;
-            if !suspended {
-                let tx = tx.clone();
-                let generation = self.generation;
-                self.watch = Some(DoorWatch::start(
-                    settings.clone(),
-                    watch && settings.door.is_some(),
-                    move |state, status| {
-                        let _ = tx.send(Message::Door(generation, state, status));
-                    },
-                ));
-            }
-        } else {
+        if !creds.configured() {
             self.ha = HaStatus::NotConfigured;
+            return;
+        }
+        let Some(entity) = door_entity.filter(|s| !s.trim().is_empty()) else {
+            self.ha = HaStatus::Connected;
+            return;
+        };
+        if !protected {
+            self.ha = HaStatus::Connected;
+            return;
+        }
+        self.ha = HaStatus::Connecting;
+        if !suspended {
+            let generation = self.generation;
+            self.watch = Some(DoorWatch::start(
+                creds.clone(),
+                entity.to_owned(),
+                move |state, status| {
+                    on_update(generation, state, status);
+                },
+            ));
         }
     }
 
-    pub(super) fn revoke_override(&mut self) {
+    pub fn revoke_override(&mut self) {
         self.mic_released = false;
         self.pending_enable = None;
     }
 
-    pub(super) fn observe(&mut self, state: DoorState, now: Instant) -> bool {
+    pub fn observe(&mut self, state: DoorState, now: Instant) -> bool {
         let previous = self.state;
         let opened = previous == DoorState::Closed && state == DoorState::Open;
         if previous != state {
@@ -88,11 +88,11 @@ impl Door {
         opened
     }
 
-    pub(super) fn allows_restore(&self) -> bool {
+    pub fn allows_restore(&self) -> bool {
         self.state == DoorState::Closed && self.release_at.is_none()
     }
 
-    pub(super) fn apply_privacy(
+    pub fn apply_privacy(
         &self,
         privacy: &mut Privacy,
         protected: bool,
@@ -103,14 +103,10 @@ impl Door {
             return Protection::Manual;
         }
         if suspended || matches!(self.state, DoorState::Offline | DoorState::Unknown) {
-            // Keep the current mic state until the door state is known:
-            // never lock or auto-mute, allow manual control, and preserve any
-            // prior Open snapshot so confirmed Closed still restores it.
             privacy.set_lock(false);
             return Protection::Unconfirmed;
         }
         if self.mic_released {
-            // Restore the snapshot without turning it into a manual mute.
             privacy.set_lock(false);
             return Protection::Manual;
         }
@@ -124,26 +120,25 @@ impl Door {
         }
     }
 
-    pub(super) fn reachable_state(&self, suspended: bool) -> bool {
-        !suspended && !matches!(self.state, DoorState::Unknown | DoorState::Offline)
-    }
-
-    pub(super) fn request_enable(&mut self, settings: &HaSettings, tx: &mpsc::Sender<Message>) {
+    pub fn request_enable<F>(&mut self, creds: &HaCredentials, door_entity: &str, on_done: F)
+    where
+        F: FnOnce(u64, u64, DoorState) + Send + 'static,
+    {
         if self.pending_enable.is_some() {
             return;
         }
         self.request = self.request.wrapping_add(1);
         self.pending_enable = Some(self.request);
         let (generation, request) = (self.generation, self.request);
-        let settings = settings.clone();
-        let tx = tx.clone();
+        let creds = creds.clone();
+        let entity = door_entity.to_owned();
         std::thread::spawn(move || {
-            let state = crate::home_assistant::probe_door(&settings).unwrap_or(DoorState::Unknown);
-            let _ = tx.send(Message::DoorAuthorized(generation, request, state));
+            let state = crate::ha::probe_door(&creds, &entity).unwrap_or(DoorState::Unknown);
+            on_done(generation, request, state);
         });
     }
 
-    pub(super) fn finish_enable(
+    pub fn finish_enable(
         &mut self,
         generation: u64,
         request: u64,
@@ -166,7 +161,7 @@ impl Door {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Protection {
+pub enum Protection {
     Manual,
     Unconfirmed,
     Locked,
@@ -174,11 +169,11 @@ pub(super) enum Protection {
 }
 
 impl Protection {
-    pub(super) fn allows_restore(self) -> bool {
+    pub fn allows_restore(self) -> bool {
         matches!(self, Self::Manual | Self::Released)
     }
 
-    pub(super) fn allows_manual_control(self) -> bool {
+    pub fn allows_manual_control(self) -> bool {
         matches!(self, Self::Manual | Self::Unconfirmed)
     }
 }

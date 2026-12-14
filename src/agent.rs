@@ -1,8 +1,7 @@
-//! Coordinates microphone privacy, Home Assistant state and local commands.
+//! Coordinates desktop sensors, Home Assistant state and local commands.
 mod active_window;
 mod audio_events;
 mod custom_commands;
-mod door;
 mod inbound_notify;
 mod media_player;
 mod media_usage;
@@ -20,7 +19,6 @@ mod system;
 mod temp_files;
 
 pub(crate) use custom_commands::{execute as run_custom_command, open_url, validate_key_combo};
-pub(crate) use door::DoorFocus;
 pub use inbound_notify::{InboundNotification, NotificationActionEvent, NotificationButton};
 use mqtt_protocol::{apply_category, is_fresh_request_id, mqtt_device, mqtt_origin};
 #[cfg(target_os = "macos")]
@@ -40,9 +38,8 @@ use self::{
     active_window::ActiveWindowSensor,
     audio_events::AudioEvents,
     custom_commands::CustomCommands,
-    door::{Door, Protection},
     inbound_notify::InboundNotify,
-    mqtt_protocol::{Broker, MqttDeadlines, Subscriptions, Topics, discovery_config},
+    mqtt_protocol::{Broker, MqttDeadlines, Subscriptions, Topics},
     network::{Network, start_network},
     network_info::NetworkSensor,
     playback::Playback,
@@ -53,10 +50,9 @@ use self::{
 use crate::{
     audio::{self, WatchEvent},
     camera,
-    home_assistant::{DoorState, HaStatus, Settings as HaSettings},
+    home_assistant::{HaStatus, HaWatch, Settings as HaSettings},
     logging::{RetryLog, log},
     mqtt_config::{Config, Entity},
-    privacy::{MicState, Privacy},
 };
 use anyhow::Result;
 use rumqttc::{
@@ -77,8 +73,9 @@ const CAMERA_WATCH_RETRY: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const LINUX_CAMERA_POLL: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MqttStatus {
+    #[default]
     NotConfigured,
     Connecting,
     Unreachable,
@@ -97,51 +94,13 @@ impl MqttStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    pub mic: MicState,
-    pub capture_active: bool,
     pub capture: audio::Capture,
-    pub locked: bool,
     pub mqtt: MqttStatus,
     pub ha: HaStatus,
-    pub fresh: bool,
-    pub door_protection: bool,
-    pub ha_offline: bool,
-    pub door_open: bool,
-    pub allow_mic_override: bool,
-    pub mic_released: bool,
     pub camera: audio::Capture,
     pub suspended: bool,
-}
-impl Default for Status {
-    fn default() -> Self {
-        Self {
-            mic: MicState::Unknown,
-            capture_active: false,
-            capture: audio::Capture::default(),
-            locked: false,
-            mqtt: MqttStatus::NotConfigured,
-            ha: HaStatus::NotConfigured,
-            fresh: false,
-            door_protection: true,
-            ha_offline: false,
-            door_open: false,
-            allow_mic_override: false,
-            mic_released: false,
-            camera: audio::Capture::default(),
-            suspended: false,
-        }
-    }
-}
-impl Status {
-    pub fn can_unmute(&self) -> bool {
-        (!self.locked || (self.allow_mic_override && self.door_open && self.fresh))
-            && matches!(self.mic, MicState::Muted | MicState::Mixed)
-    }
-    pub fn can_quit(&self) -> bool {
-        !self.locked
-    }
 }
 
 #[derive(Debug)]
@@ -156,8 +115,6 @@ impl std::fmt::Display for StartupStateError {
 impl std::error::Error for StartupStateError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteActionKind {
-    MicMute,
-    MicUnmute,
     Power(&'static str),
     ShutdownCountdown(u8),
     ShutdownCancelled,
@@ -172,9 +129,6 @@ pub struct RemoteActionEvent {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
-    Mute,
-    Unmute,
-    Toggle,
     CancelShutdown,
     Quit,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -272,8 +226,7 @@ pub enum Message {
     MpdBindResolved(u64, String, Result<std::net::IpAddr>),
     MpdSyncResult(u64, MpdSyncKey, Result<Option<String>>),
     NotifyScriptSyncResult(u64, NotifyScriptSyncKey, Result<()>),
-    Door(u64, DoorState, HaStatus),
-    DoorAuthorized(u64, u64, DoorState),
+    HaStatus(u64, HaStatus),
     Metrics(metrics::MetricsSample),
     ActiveWindow(active_window::ActiveWindowSnapshot),
     NetworkInfo(network_info::NetworkSnapshot),
@@ -286,7 +239,6 @@ pub enum Message {
     PluginHaState(crate::plugins::protocol::PluginId, String, String),
     PluginHaRemove(crate::plugins::protocol::PluginId),
     PluginSyncLifecycle(Vec<(crate::plugins::protocol::PluginId, String, bool, bool)>),
-    RefreshAudio,
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     CameraChanged,
     #[cfg(windows)]
@@ -306,21 +258,8 @@ fn wait_for_event(
     }
 }
 
-// A mixed or failed readback is never a reason to enable an input.
-fn toggle_target(mic: MicState, locked: bool) -> Option<bool> {
-    if locked {
-        return None;
-    }
-    match mic {
-        MicState::Enabled | MicState::Mixed | MicState::Error => Some(false),
-        MicState::Muted => Some(true),
-        _ => None,
-    }
-}
-
 #[derive(PartialEq)]
 struct MqttReport {
-    microphone: Option<bool>,
     speaker: Option<audio::Output>,
     media_player: Option<(playback::MediaSession, audio::Output)>,
     usage: [Option<audio::Capture>; 2],
@@ -347,12 +286,10 @@ struct Turn {
     read_audio: bool,
     read_output: bool,
     check_camera: bool,
-    focus_event: Option<DoorFocus>,
     inbound_notification: Option<InboundNotification>,
     remote_action: Option<RemoteActionEvent>,
     plugin_ha_command: Option<(crate::plugins::protocol::PluginId, String, String)>,
     local: Option<Command>,
-    enable_authorized: bool,
     session_event: Option<&'static str>,
 }
 
@@ -360,10 +297,10 @@ struct Agent<'a> {
     path: &'a Path,
     tx: mpsc::Sender<Message>,
     cfg: Config,
-    privacy: Privacy,
     ha: HaSettings,
-    protected: bool,
-    door: Door,
+    ha_generation: u64,
+    ha_watch: Option<HaWatch>,
+    ha_status: HaStatus,
     audio: audio::Audio,
     topics: Topics,
     system: System,
@@ -401,7 +338,7 @@ struct Agent<'a> {
     fallback_clock: Option<(Instant, SystemTime)>,
     suspended: bool,
     watch_failed_in_sleep: bool,
-    observation: (MicState, bool, audio::Capture),
+    capture: audio::Capture,
     mqtt_deadlines: MqttDeadlines,
     last_report: Option<MqttReport>,
     last_status: Option<Status>,
@@ -410,10 +347,25 @@ struct Agent<'a> {
 }
 
 impl<'a> Agent<'a> {
+    fn restart_ha_watch(&mut self) {
+        self.ha_watch = None;
+        self.ha_generation = self.ha_generation.wrapping_add(1);
+        if self.ha.configured() {
+            self.ha_status = HaStatus::Connecting;
+            if !self.suspended {
+                let tx = self.tx.clone();
+                let generation = self.ha_generation;
+                self.ha_watch = Some(HaWatch::start(self.ha.clone(), move |status| {
+                    let _ = tx.send(Message::HaStatus(generation, status));
+                }));
+            }
+        } else {
+            self.ha_status = HaStatus::NotConfigured;
+        }
+    }
+
     fn new(path: &'a Path, tx: mpsc::Sender<Message>) -> Result<Self> {
         let cfg = Config::load(path).map_err(|e| e.context(StartupStateError))?;
-        let privacy = Privacy::load(&path.with_file_name("state.json"))
-            .map_err(|e| e.context(StartupStateError))?;
         let ha = match HaSettings::load(path) {
             Ok(settings) => settings,
             Err(error) => {
@@ -421,15 +373,9 @@ impl<'a> Agent<'a> {
                     path,
                     &format!("Home Assistant settings need attention: {error:#}"),
                 );
-                HaSettings {
-                    enabled: Some(true),
-                    ..HaSettings::default()
-                }
+                HaSettings::default()
             }
         };
-        let protected = ha.enabled.unwrap_or(cfg.door_protection);
-        let mut door = Door::new();
-        door.restart(&ha, protected, false, &tx);
         let audio = audio::Audio::new()?;
         let topics = Topics::for_node(&cfg.node);
         let system = System::new(&topics.base, path);
@@ -446,7 +392,6 @@ impl<'a> Agent<'a> {
         let (network, disconnected) = start_network(
             path,
             &cfg,
-            &topics.set,
             Power::enabled(&cfg).then_some(power.command_topic.as_str()),
             &topics.availability,
             generation,
@@ -455,14 +400,14 @@ impl<'a> Agent<'a> {
         let mpd_device_url = crate::home_assistant::mpd::saved_device_url(path, &ha);
         let local_player = media_player::LocalPlayer::new(ha.clone(), tx.clone());
         let now = Instant::now();
-        Ok(Self {
+        let mut agent = Self {
             path,
             tx,
             cfg,
-            privacy,
             ha,
-            protected,
-            door,
+            ha_generation: 0,
+            ha_watch: None,
+            ha_status: HaStatus::NotConfigured,
             audio,
             topics,
             system,
@@ -501,7 +446,7 @@ impl<'a> Agent<'a> {
             fallback_clock: None,
             suspended: false,
             watch_failed_in_sleep: false,
-            observation: (MicState::Unknown, false, audio::Capture::default()),
+            capture: audio::Capture::default(),
             mqtt_deadlines: MqttDeadlines {
                 subscribe: now,
                 discovery: None,
@@ -511,7 +456,9 @@ impl<'a> Agent<'a> {
             last_status: None,
             logs: Logs::default(),
             session_ended: false,
-        })
+        };
+        agent.restart_ha_watch();
+        Ok(agent)
     }
 
     fn restart_network_if_ready(&mut self) -> Result<()> {
@@ -527,7 +474,6 @@ impl<'a> Agent<'a> {
             let (replacement, disconnected) = start_network(
                 self.path,
                 &self.cfg,
-                &self.topics.set,
                 Power::enabled(&self.cfg).then_some(self.power.command_topic.as_str()),
                 &self.topics.availability,
                 self.generation,
@@ -545,7 +491,6 @@ impl<'a> Agent<'a> {
             self.next_audio,
             self.audio_events.deadline().filter(|_| !self.suspended),
             self.mqtt_deadlines.next(self.broker),
-            self.door.release_at,
             self.camera_next,
             self.power.deadline().filter(|_| !self.suspended),
             self.playback.deadline().filter(|_| !self.suspended),
@@ -579,7 +524,6 @@ impl<'a> Agent<'a> {
         now: Instant,
         wall: SystemTime,
         update: &mut impl FnMut(Status),
-        switch_focus: &mut impl FnMut(DoorFocus),
         notify: &mut impl FnMut(InboundNotification),
         on_remote_action: &mut impl FnMut(RemoteActionEvent),
         on_plugin_ha_command: &mut impl FnMut(crate::plugins::protocol::PluginId, String, String),
@@ -599,12 +543,7 @@ impl<'a> Agent<'a> {
                         > Duration::from_secs(4)
             });
         if gap {
-            self.door.restart(
-                &self.ha,
-                self.protected && !self.suspended,
-                self.suspended,
-                &self.tx,
-            );
+            self.restart_ha_watch();
             turn.read_audio = true;
         }
 
@@ -677,20 +616,8 @@ impl<'a> Agent<'a> {
 
         self.maintain_mqtt(now, wall);
 
-        if is_due(self.door.release_at, now) {
-            self.door.release_at = None;
-            turn.read_audio = true;
-        }
-        let ha_offline = self.protected && !self.suspended && self.door.state == DoorState::Offline;
-        let fresh = self.door.reachable_state(self.suspended);
-        let door_open = self.protected && !self.suspended && self.door.state == DoorState::Open;
-        let override_allowed = self.ha.allow_mic_override && door_open;
-        let protection = self
-            .door
-            .apply_privacy(&mut self.privacy, self.protected, self.suspended);
-
         self.poll_camera(now, turn.check_camera);
-        self.update_audio(now, wall, protection, override_allowed, &turn);
+        self.update_audio(now, wall, &turn);
 
         let output_needed = self.cfg.exposes(Entity::MediaPlayer)
             || ((self.cfg.exposes(Entity::SpeakerMute) || self.cfg.exposes(Entity::SpeakerVolume))
@@ -706,15 +633,10 @@ impl<'a> Agent<'a> {
         self.maintain_mpd(now);
         self.maintain_notify_script(now);
 
-        if matches!(turn.local, Some(Command::Quit))
-            && (protection.allows_restore() || protection.allows_manual_control())
-        {
+        if matches!(turn.local, Some(Command::Quit)) {
             return Ok(true);
         }
 
-        if let Some(event) = turn.focus_event {
-            switch_focus(event);
-        }
         if let Some(alert) = turn.inbound_notification {
             notify(alert);
         }
@@ -733,29 +655,10 @@ impl<'a> Agent<'a> {
                 on_remote_action(remote);
             }
         }
-        if !self.suspended {
-            let client = self.broker.subscribed().then_some(&self.network.client);
-            if let Some(remote) = self
-                .power
-                .tick(now, self.path, client, self.generation, &self.tx)
-            {
-                on_remote_action(remote);
-            }
-        }
-        let (mic, capture_active, capture) = &self.observation;
         let status = Status {
-            mic: *mic,
-            capture_active: *capture_active,
-            capture: capture.clone(),
-            locked: self.privacy.locked(),
+            capture: self.capture.clone(),
             mqtt: self.broker.status(),
-            ha: self.door.ha,
-            fresh,
-            door_protection: self.protected,
-            ha_offline,
-            door_open,
-            allow_mic_override: self.ha.allow_mic_override,
-            mic_released: self.door.mic_released,
+            ha: self.ha_status,
             camera: self.camera.clone(),
             suspended: self.suspended,
         };
@@ -986,18 +889,7 @@ impl<'a> Agent<'a> {
                 turn.read_output = true;
             }
             Ok(Message::ReconfigureHa(settings)) if self.ha != settings => {
-                let watch_changed = self.ha.url != settings.url
-                    || self.ha.token != settings.token
-                    || self.ha.door != settings.door
-                    || self.ha.enabled != settings.enabled;
-                let mic_override_changed =
-                    self.ha.allow_mic_override != settings.allow_mic_override;
-                if watch_changed
-                    || self.ha.focus_on_open != settings.focus_on_open
-                    || self.ha.restore_focus_on_close != settings.restore_focus_on_close
-                {
-                    turn.focus_event = Some(DoorFocus::Reset);
-                }
+                let watch_changed = self.ha.url != settings.url || self.ha.token != settings.token;
                 self.ha = settings;
                 self.mpd_bind_ip = None;
                 self.mpd_server_retry_at = None;
@@ -1005,67 +897,17 @@ impl<'a> Agent<'a> {
                 self.mpd_bind_sync.invalidate();
                 self.mpd_ha_sync.invalidate();
                 self.notify_script_sync.invalidate();
-                self.protected = self.ha.enabled.unwrap_or(self.cfg.door_protection);
                 if watch_changed {
-                    self.door.restart(
-                        &self.ha,
-                        self.protected && !self.suspended,
-                        self.suspended,
-                        &self.tx,
-                    );
-                } else if mic_override_changed && !self.ha.allow_mic_override {
-                    self.door.revoke_override();
+                    self.restart_ha_watch();
                 }
-                turn.read_audio |= watch_changed || mic_override_changed;
             }
-            Ok(Message::Door(generation, state, status))
-                if generation == self.door.generation && !self.suspended =>
+            Ok(Message::HaStatus(generation, status))
+                if generation == self.ha_generation && !self.suspended =>
             {
-                let became_connected = self.door.ha != status && status == HaStatus::Connected;
-                self.door.ha = status;
+                let became_connected = self.ha_status != status && status == HaStatus::Connected;
+                self.ha_status = status;
                 if became_connected {
                     self.mpd_bind_sync.invalidate();
-                }
-                if self.protected {
-                    let closed = state == DoorState::Closed && self.door.state != state;
-                    if self.door.observe(state, now) {
-                        turn.focus_event =
-                            self.ha.focus_on_open.clone().map(|target| DoorFocus::Open {
-                                target,
-                                restore: self.ha.restore_focus_on_close,
-                            });
-                    } else if closed
-                        && self.ha.restore_focus_on_close
-                        && self.ha.focus_on_open.is_some()
-                    {
-                        turn.focus_event = Some(DoorFocus::Closed);
-                    }
-                    turn.read_audio = true;
-                }
-            }
-            Ok(Message::DoorAuthorized(generation, request, state)) => {
-                if let Some(confirmed) = self.door.finish_enable(
-                    generation,
-                    request,
-                    state,
-                    self.ha.allow_mic_override && self.protected && !self.suspended,
-                ) {
-                    if confirmed {
-                        turn.enable_authorized = true;
-                        turn.local = Some(Command::Unmute);
-                    } else {
-                        log(
-                            self.path,
-                            "Unmute cancelled: Home Assistant did not confirm the expected door state",
-                        );
-                        self.door.restart(
-                            &self.ha,
-                            self.protected && !self.suspended,
-                            self.suspended,
-                            &self.tx,
-                        );
-                    }
-                    turn.read_audio = true;
                 }
             }
             Ok(Message::Metrics(sample)) if self.cfg.exposes_metrics() => {
@@ -1155,7 +997,6 @@ impl<'a> Agent<'a> {
                     turn.read_audio = true;
                 }
             }
-            Ok(Message::RefreshAudio) => turn.read_audio = true,
             Ok(Message::CameraChanged) => turn.check_camera = true,
             #[cfg(windows)]
             Ok(Message::CameraWatchFailed) => {
@@ -1182,7 +1023,7 @@ impl<'a> Agent<'a> {
         let with_playback = self.cfg.playback_enabled();
         let with_notify = InboundNotify::enabled(&self.cfg);
         let with_commands = CustomCommands::enabled(&self.cfg);
-        let required_count = 1 + usize::from(self.cfg.exposes(Entity::Microphone));
+        let required_count = 1;
         let power_index = required_count;
         let playback_index = power_index + usize::from(with_power);
         let notify_index = playback_index + usize::from(with_playback);
@@ -1257,33 +1098,7 @@ impl<'a> Agent<'a> {
     }
 
     fn handle_mqtt_publish(&mut self, p: &Publish, now: Instant, turn: &mut Turn) {
-        if self.cfg.exposes(Entity::Microphone)
-            && p.topic == self.topics.set
-            && !p.retain
-            && self.broker.subscribed()
-        {
-            turn.local = match p.payload.as_ref() {
-                b"OFF" => {
-                    turn.remote_action = Some(RemoteActionEvent {
-                        kind: RemoteActionKind::MicMute,
-                        failed: false,
-                    });
-                    Some(Command::Mute)
-                }
-                b"ON" => {
-                    turn.remote_action = Some(RemoteActionEvent {
-                        kind: RemoteActionKind::MicUnmute,
-                        failed: false,
-                    });
-                    Some(Command::Unmute)
-                }
-                _ => None,
-            };
-            if turn.local.is_some() {
-                self.last_report = None;
-                turn.read_audio = true;
-            }
-        } else if p.topic == HA_STATUS && !p.retain && p.payload.as_ref() == b"online" {
+        if p.topic == HA_STATUS && !p.retain && p.payload.as_ref() == b"online" {
             self.last_report = None;
             self.mqtt_deadlines.discovery = Some(now);
             self.mpd_bind_sync.invalidate();
@@ -1428,17 +1243,11 @@ impl<'a> Agent<'a> {
                     self.mpd_ha_sync.invalidate();
                     self.notify_script_sync.invalidate();
                 }
-                self.door.restart(
-                    &self.ha,
-                    self.protected && !self.suspended,
-                    self.suspended,
-                    &self.tx,
-                );
+                self.restart_ha_watch();
                 self.camera_next = (!self.suspended).then_some(now);
                 if self.suspended {
                     self.power.cancel_shutdown(self.path, None, self.generation);
-                    self.observation.1 = false;
-                    self.observation.2 = audio::Capture::default();
+                    self.capture = audio::Capture::default();
                     self.camera = audio::Capture::default();
                     self.active_window.clear();
                     self.read_camera = Box::new(camera::monitor(self.tx.clone()));
@@ -1486,11 +1295,6 @@ impl<'a> Agent<'a> {
             return;
         }
         let filters = std::iter::once(HA_STATUS)
-            .chain(
-                self.cfg
-                    .exposes(Entity::Microphone)
-                    .then_some(self.topics.set.as_str()),
-            )
             .map(|topic| SubscribeFilter::new(topic.into(), Q))
             .chain(
                 Power::enabled(&self.cfg).then(|| {
@@ -1531,20 +1335,6 @@ impl<'a> Agent<'a> {
             return;
         }
         let publish = (|| -> Result<()> {
-            self.network.client.try_publish(
-                &self.topics.discovery,
-                if self.cfg.exposes(Entity::Microphone) {
-                    discovery_config(
-                        &self.cfg,
-                        &self.topics.set,
-                        &self.topics.state,
-                        &self.topics.availability,
-                    )
-                } else {
-                    String::new()
-                },
-                RETAINED,
-            )?;
             self.power.discover(
                 &self.network.client,
                 &self.cfg,
@@ -1769,87 +1559,29 @@ impl<'a> Agent<'a> {
         }
     }
 
-    fn update_audio(
-        &mut self,
-        now: Instant,
-        wall: SystemTime,
-        protection: Protection,
-        override_allowed: bool,
-        turn: &Turn,
-    ) {
+    fn update_audio(&mut self, now: Instant, wall: SystemTime, turn: &Turn) {
         let backstop = self
             .audio_events
-            .backstop_interval(self.protected, self.privacy.locked())
+            .backstop_interval()
             .filter(|_| !self.suspended);
-        if turn.read_audio && (!self.suspended || matches!(turn.local, Some(Command::Mute))) {
-            let policy = protection;
-            let devices = self.audio.inputs().or_else(|error| {
-                if matches!(turn.local, Some(Command::Mute)) {
-                    self.door.pending_enable = None;
-                    self.privacy
-                        .tick_microphone(&audio::Inputs::default(), Some(false), false)?;
-                }
-                Err(error)
-            });
-            let result = devices.and_then(|devices| {
-                let action = match turn.local {
-                    Some(Command::Mute) => Some(false),
-                    Some(Command::Unmute) => Some(true),
-                    Some(Command::Toggle) => toggle_target(
-                        Privacy::observe(&devices).unwrap_or(MicState::Error),
-                        self.privacy.locked() && !override_allowed,
-                    ),
-                    _ => None,
-                };
-                let reading = match action {
-                    Some(false) => {
-                        self.door.pending_enable = None;
-                        self.privacy
-                            .tick_microphone(&devices, Some(false), policy.allows_restore())
-                    }
-                    Some(true)
-                        if policy.allows_manual_control()
-                            || (turn.enable_authorized && policy.allows_restore()) =>
-                    {
-                        self.privacy.tick_microphone(&devices, Some(true), true)
-                    }
-                    Some(true) if policy == Protection::Released || override_allowed => {
-                        self.door.request_enable(&self.ha, &self.tx);
-                        self.privacy.tick_microphone(&devices, None, false)
-                    }
-                    Some(true) => {
-                        log(
-                            self.path,
-                            "Unmute ignored: waiting for door protection to release",
-                        );
-                        self.privacy.tick_microphone(&devices, None, false)
-                    }
-                    None => self
-                        .privacy
-                        .tick_microphone(&devices, None, policy.allows_restore()),
-                }?;
-                Ok((reading.state, reading.capture_active, devices.capture()))
-            });
-
+        let mut had_error = false;
+        if turn.read_audio && !self.suspended {
             let end = Instant::now();
             let fallback = backstop.map(|interval| end + interval);
-            match result {
-                Ok(reading) => {
-                    self.observation = reading;
+            match self.audio.inputs() {
+                Ok(devices) => {
+                    self.capture = devices.capture();
                     self.logs.audio.recovered();
                     self.audio_retry = Duration::from_secs(1);
                     self.next_audio = fallback;
                 }
                 Err(error) => {
-                    self.observation = (MicState::Error, false, audio::Capture::default());
+                    had_error = true;
+                    self.capture = audio::Capture::default();
                     self.logs
                         .audio
                         .failure(self.path, format_args!("Audio: {error:#}"));
-                    let retry = if self.privacy.locked() {
-                        Duration::from_millis(250)
-                    } else {
-                        self.audio_retry
-                    };
+                    let retry = self.audio_retry;
                     self.audio_retry = (self.audio_retry * 2).min(Duration::from_secs(30));
                     self.next_audio = Some(fallback.map_or(end + retry, |at| at.min(end + retry)));
                 }
@@ -1865,20 +1597,15 @@ impl<'a> Agent<'a> {
             }
         } else {
             self.fallback_clock = None;
-            if self.observation.0 != MicState::Error {
+            if !had_error {
                 self.next_audio = None;
             }
         }
     }
 
     fn publish_state(&mut self, now: Instant) {
-        let (mic, _, capture) = &self.observation;
+        let capture = &self.capture;
         let report = MqttReport {
-            microphone: self
-                .cfg
-                .exposes(Entity::Microphone)
-                .then(|| mic.ha_enabled())
-                .flatten(),
             speaker: ((self.cfg.exposes(Entity::SpeakerMute)
                 || self.cfg.exposes(Entity::SpeakerVolume))
                 && self.playback.subscribed)
@@ -1917,21 +1644,6 @@ impl<'a> Agent<'a> {
             || is_due(self.mqtt_deadlines.publish_state, now)
         {
             let publish = (|| -> Result<()> {
-                if self
-                    .last_report
-                    .as_ref()
-                    .is_none_or(|last| last.microphone != report.microphone)
-                {
-                    self.network.client.try_publish(
-                        &self.topics.state,
-                        match report.microphone {
-                            Some(true) => "ON",
-                            Some(false) => "OFF",
-                            None => "",
-                        },
-                        RETAINED,
-                    )?;
-                }
                 if report.speaker.is_some()
                     && self
                         .last_report
@@ -2216,7 +1928,6 @@ pub fn run(
     rx: mpsc::Receiver<Message>,
     tx: mpsc::Sender<Message>,
     mut update: impl FnMut(Status),
-    mut switch_focus: impl FnMut(DoorFocus),
     mut notify: impl FnMut(InboundNotification),
     mut on_remote_action: impl FnMut(RemoteActionEvent),
     mut on_plugin_ha_command: impl FnMut(crate::plugins::protocol::PluginId, String, String),
@@ -2232,7 +1943,6 @@ pub fn run(
             now,
             wall,
             &mut update,
-            &mut switch_focus,
             &mut notify,
             &mut on_remote_action,
             &mut on_plugin_ha_command,
@@ -2267,259 +1977,6 @@ fn ensure_mpd_password(cfg: &mut Config, path: &Path) -> Result<bool> {
 mod tests {
     use super::*;
     use std::fs;
-    #[test]
-    fn protection_policy_permissions() {
-        assert!(Protection::Manual.allows_restore());
-        assert!(Protection::Manual.allows_manual_control());
-        assert!(!Protection::Unconfirmed.allows_restore());
-        assert!(Protection::Unconfirmed.allows_manual_control());
-        assert!(!Protection::Locked.allows_restore());
-        assert!(!Protection::Locked.allows_manual_control());
-        assert!(Protection::Released.allows_restore());
-        assert!(!Protection::Released.allows_manual_control());
-    }
-
-    #[test]
-    fn door_only_delays_release_after_observed_open() {
-        let now = Instant::now();
-        let mut door = Door::new();
-        assert!(!door.allows_restore());
-        // Unknown -> Closed restores immediately without a 3s delay.
-        assert!(!door.observe(DoorState::Closed, now));
-        assert_eq!(door.release_at, None);
-        assert!(door.allows_restore());
-        // Closed -> Open -> Closed arms the 3s release delay.
-        assert!(door.observe(DoorState::Open, now));
-        assert_eq!(door.release_at, None);
-        assert!(!door.allows_restore());
-        assert!(!door.observe(DoorState::Closed, now));
-        assert_eq!(door.release_at, Some(now + Duration::from_secs(3)));
-        door.observe(DoorState::Closed, now + Duration::from_secs(1));
-        assert_eq!(door.release_at, Some(now + Duration::from_secs(3)));
-        assert!(!door.allows_restore());
-        // Temporary override clears the 3s delay when the door later closes.
-        assert!(door.observe(DoorState::Open, now));
-        door.mic_released = true;
-        assert!(!door.observe(DoorState::Open, now));
-        assert!(door.mic_released);
-        door.observe(DoorState::Closed, now);
-        assert!(!door.mic_released);
-        assert!(door.allows_restore());
-        door.observe(DoorState::Unknown, now);
-        assert!(!door.allows_restore());
-        assert!(!door.observe(DoorState::Open, now));
-    }
-
-    #[test]
-    fn local_mic_release_is_limited_to_the_current_open_door() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("hexaagent-release-{}", std::process::id()));
-        let mut privacy = Privacy::load(&path)?;
-        let mut door = Door::new();
-        let now = Instant::now();
-        door.observe(DoorState::Open, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Locked
-        );
-        door.pending_enable = Some(9);
-        assert_eq!(
-            door.finish_enable(0, 9, DoorState::Open, false),
-            Some(false)
-        );
-        assert!(!door.mic_released);
-        door.pending_enable = Some(10);
-        assert_eq!(door.finish_enable(0, 10, DoorState::Open, true), Some(true));
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Manual
-        );
-        assert!(!privacy.locked());
-
-        door.pending_enable = Some(11);
-        door.revoke_override();
-        assert_eq!(door.finish_enable(0, 11, DoorState::Open, false), None);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Locked
-        );
-
-        let mut status = Status {
-            mic: MicState::Muted,
-            locked: true,
-            door_open: true,
-            fresh: true,
-            ..Status::default()
-        };
-        assert!(!status.can_unmute());
-        status.allow_mic_override = true;
-        assert!(status.can_unmute());
-        status.fresh = false;
-        assert!(!status.can_unmute());
-
-        door.pending_enable = Some(12);
-        assert_eq!(door.finish_enable(0, 12, DoorState::Open, true), Some(true));
-        door.observe(DoorState::Closed, now);
-        assert!(!door.mic_released);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Released
-        );
-        door.observe(DoorState::Open, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Locked
-        );
-
-        door.mic_released = true;
-        door.observe(DoorState::Unknown, now);
-        assert!(!door.mic_released);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Unconfirmed
-        );
-        assert!(!privacy.locked());
-        Ok(())
-    }
-
-    #[test]
-    fn unknown_offline_and_suspend_never_lock_and_closed_restores() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("hexaagent-offline-{}", std::process::id()));
-        let mut privacy = Privacy::load(&path)?;
-        let now = Instant::now();
-        let mut door = Door::new();
-        door.observe(DoorState::Open, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Locked
-        );
-        door.pending_enable = Some(12);
-
-        door.observe(DoorState::Offline, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Unconfirmed
-        );
-        assert!(!privacy.locked());
-        assert_eq!(door.finish_enable(0, 12, DoorState::Closed, false), None);
-        let status = Status {
-            mic: MicState::Muted,
-            ha_offline: true,
-            ..Status::default()
-        };
-        assert!(status.can_unmute());
-
-        // Unknown never locks, and Unknown -> Closed releases immediately.
-        door.ha = HaStatus::Connected;
-        door.observe(DoorState::Unknown, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Unconfirmed
-        );
-        assert!(!privacy.locked());
-        door.observe(DoorState::Closed, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Released
-        );
-        assert!(!privacy.locked());
-
-        // Suspend never locks either.
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, true),
-            Protection::Unconfirmed
-        );
-        assert!(!privacy.locked());
-        Ok(())
-    }
-
-    #[test]
-    fn startup_reconnect_and_suspend_never_lock_without_confirmed_open() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("hexaagent-no-flap-{}", std::process::id()));
-        let _ = fs::remove_file(&path);
-        let mut privacy = Privacy::load(&path)?;
-        let now = Instant::now();
-        let mut door = Door::new();
-        door.ha = HaStatus::Connecting;
-
-        // Startup while HA is connecting must not lock even if a stale lock was persisted.
-        privacy.set_lock(true);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Unconfirmed
-        );
-        assert!(!privacy.locked());
-
-        // Initial closed event releases immediately without a 3s lock flap.
-        door.ha = HaStatus::Connected;
-        door.observe(DoorState::Closed, now);
-        assert!(door.release_at.is_none());
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Released
-        );
-        assert!(!privacy.locked());
-
-        // Offline -> Closed reconnect must not lock or impose a 3s delay.
-        door.ha = HaStatus::Offline;
-        door.observe(DoorState::Offline, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Unconfirmed
-        );
-        door.ha = HaStatus::Connected;
-        door.observe(DoorState::Closed, now);
-        assert!(door.release_at.is_none());
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Released
-        );
-        assert!(!privacy.locked());
-
-        // Confirmed Open -> Closed still honors the 3s release delay.
-        door.observe(DoorState::Open, now);
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Locked
-        );
-        assert!(privacy.locked());
-        door.observe(DoorState::Closed, now);
-        assert!(door.release_at.is_some());
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Locked
-        );
-        assert!(privacy.locked());
-        door.release_at = None;
-        assert_eq!(
-            door.apply_privacy(&mut privacy, true, false),
-            Protection::Released
-        );
-        assert!(!privacy.locked());
-        let _ = fs::remove_file(&path);
-        Ok(())
-    }
-
-    #[test]
-    fn protected_unmute_requires_the_current_request_and_door_state() {
-        let mut door = Door::new();
-        door.state = DoorState::Closed;
-        door.pending_enable = Some(10);
-        assert_eq!(door.finish_enable(1, 10, DoorState::Closed, false), None);
-        assert_eq!(door.finish_enable(0, 9, DoorState::Closed, false), None);
-        assert_eq!(
-            door.finish_enable(0, 10, DoorState::Open, false),
-            Some(false)
-        );
-        door.pending_enable = Some(11);
-        assert_eq!(
-            door.finish_enable(0, 11, DoorState::Closed, false),
-            Some(true)
-        );
-        assert_eq!(door.finish_enable(0, 11, DoorState::Closed, false), None);
-        door.pending_enable = Some(12);
-        door.observe(DoorState::Open, Instant::now());
-        assert_eq!(door.finish_enable(0, 12, DoorState::Closed, false), None);
-    }
 
     #[test]
     fn only_pending_mqtt_work_arms_a_deadline() {
@@ -2542,19 +1999,6 @@ mod tests {
     }
 
     #[test]
-    fn toggle_never_enables_mixed_or_locked() {
-        use MicState::*;
-        for state in [Enabled, Mixed, Error] {
-            assert_eq!(toggle_target(state, false), Some(false));
-        }
-        assert_eq!(toggle_target(Muted, false), Some(true));
-        assert_eq!(toggle_target(Unknown, false), None);
-        for state in [Enabled, Muted, Mixed, Error, Unknown] {
-            assert_eq!(toggle_target(state, true), None);
-        }
-    }
-
-    #[test]
     fn subscriptions_require_the_matching_ack_and_all_granted_topics() {
         let pending = Subscriptions::Sent(3);
         let grants = [SubscribeReasonCode::Success(Q); 3];
@@ -2571,319 +2015,6 @@ mod tests {
             pending.acknowledge(3, &grants[..2], 3),
             Subscriptions::Rejected
         );
-    }
-
-    #[test]
-    fn invalid_saved_state_is_preserved_for_operator_recovery() -> Result<()> {
-        let folder =
-            std::env::temp_dir().join(format!("hexa-agent-recovery-{}", std::process::id()));
-        fs::create_dir(&folder)?;
-        let result = (|| -> Result<()> {
-            let state = folder.join("state.json");
-            fs::write(&state, b"incomplete snapshot")?;
-            let (tx, rx) = mpsc::channel();
-            let error = run(
-                &folder.join("config.toml"),
-                rx,
-                tx,
-                |_| {},
-                |_| {},
-                |_| {},
-                |_| {},
-                |_, _, _| {},
-            )
-            .unwrap_err();
-            assert!(error.is::<StartupStateError>());
-            assert_eq!(fs::read(state)?, b"incomplete snapshot");
-            Ok(())
-        })();
-        fs::remove_dir_all(folder)?;
-        result
-    }
-
-    #[test]
-    fn upgrade_handoff_exits_cleanly_while_preserving_locked_state() -> Result<()> {
-        let folder = std::env::temp_dir().join(format!(
-            "hexa-agent-handoff-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        fs::create_dir(&folder)?;
-        let result = (|| -> Result<()> {
-            let state = folder.join("state.json");
-            let initial_state = br#"{"locked":true,"manual_mute":false,"original":{},"manual":{}}"#;
-            fs::write(&state, initial_state)?;
-            let (tx, rx) = mpsc::channel();
-            tx.send(Message::Local(Command::UpgradeHandoff))?;
-            run(
-                &folder.join("config.toml"),
-                rx,
-                tx,
-                |_| {},
-                |_| {},
-                |_| {},
-                |_| {},
-                |_, _, _| {},
-            )?;
-            let after: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
-            assert_eq!(after["locked"], true);
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(folder);
-        result
-    }
-
-    #[test]
-    fn home_assistant_outage_preserves_door_snapshot_for_reconnect_and_manual_override()
-    -> Result<()> {
-        use crate::audio::{Control, Input, Inputs, Snapshot};
-        use std::{cell::RefCell, rc::Rc};
-
-        struct FakeInput {
-            id: String,
-            state: Rc<RefCell<Snapshot>>,
-        }
-        impl Input for FakeInput {
-            fn id(&self) -> &str {
-                &self.id
-            }
-            fn read(&self) -> Result<Snapshot> {
-                Ok(self.state.borrow().clone())
-            }
-            fn write(&self, control: &Control) -> Result<()> {
-                self.state.borrow_mut()[0] = control.clone();
-                Ok(())
-            }
-            fn capture_clients(&self) -> Option<&[Option<String>]> {
-                Some(&[])
-            }
-        }
-
-        let make_inputs = |gain: f32| {
-            let state = Rc::new(RefCell::new(vec![Control {
-                selector: 1,
-                element: 0,
-                value: gain,
-                mute_flag: false,
-            }]));
-            let mut inputs = Inputs::default();
-            inputs.add(Ok(Some(FakeInput {
-                id: "mic".into(),
-                state: state.clone(),
-            })));
-            (inputs, state)
-        };
-        let tick = |door: &Door,
-                    privacy: &mut Privacy,
-                    inputs: &Inputs,
-                    protected: bool,
-                    cmd: Option<bool>|
-         -> Result<(Protection, MicState)> {
-            let policy = door.apply_privacy(privacy, protected, false);
-            let reading = match cmd {
-                Some(false) => {
-                    privacy.tick_microphone(inputs, Some(false), policy.allows_restore())?
-                }
-                Some(true) if policy.allows_manual_control() => {
-                    privacy.tick_microphone(inputs, Some(true), true)?
-                }
-                _ => privacy.tick_microphone(inputs, None, policy.allows_restore())?,
-            };
-            Ok((policy, reading.state))
-        };
-
-        let folder = std::env::temp_dir().join(format!(
-            "hexaagent-offline-restore-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        fs::create_dir(&folder)?;
-        let result = (|| -> Result<()> {
-            let now = Instant::now();
-
-            // 1. Open -> Offline -> Closed restores the pre-mute gain automatically.
-            let mut privacy = Privacy::load(&folder.join("case1.json"))?;
-            let (inputs, state) = make_inputs(0.6);
-            let mut door = Door::new();
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-
-            door.ha = HaStatus::Offline;
-            door.observe(DoorState::Offline, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Unconfirmed, MicState::Muted)
-            );
-            assert!(!privacy.locked());
-
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Released, MicState::Enabled)
-            );
-            assert_eq!(state.borrow()[0].value, 0.6);
-
-            // 2. Open -> Offline -> Open -> Closed keeps the original unmuted snapshot (never overwrites with muted).
-            let mut privacy = Privacy::load(&folder.join("case2.json"))?;
-            let (inputs, state) = make_inputs(0.5);
-            let mut door = Door::new();
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-
-            door.ha = HaStatus::Offline;
-            door.observe(DoorState::Offline, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Unconfirmed, MicState::Muted)
-            );
-
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-            door.release_at = None;
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Released, MicState::Enabled)
-            );
-            assert_eq!(state.borrow()[0].value, 0.5);
-
-            // 3. Open -> Closed (3s cooldown) -> Offline -> Closed restores once HA returns.
-            let mut privacy = Privacy::load(&folder.join("case3.json"))?;
-            let (inputs, state) = make_inputs(0.7);
-            let mut door = Door::new();
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-            door.ha = HaStatus::Offline;
-            door.observe(DoorState::Offline, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Unconfirmed, MicState::Muted)
-            );
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Released, MicState::Enabled)
-            );
-            assert_eq!(state.borrow()[0].value, 0.7);
-
-            // 4. Explicit manual unmute while HA is offline still works immediately and restores saved gain.
-            let mut privacy = Privacy::load(&folder.join("case4.json"))?;
-            let (inputs, state) = make_inputs(0.45);
-            let mut door = Door::new();
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-            door.ha = HaStatus::Offline;
-            door.observe(DoorState::Offline, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Unconfirmed, MicState::Muted)
-            );
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, Some(true))?,
-                (Protection::Unconfirmed, MicState::Enabled)
-            );
-            assert_eq!(state.borrow()[0].value, 0.45);
-
-            // 5. Explicit manual mute while HA is offline supersedes automatic restore on reconnect.
-            let mut privacy = Privacy::load(&folder.join("case5.json"))?;
-            let (inputs, state) = make_inputs(0.55);
-            let mut door = Door::new();
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-            door.ha = HaStatus::Offline;
-            door.observe(DoorState::Offline, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, Some(false))?,
-                (Protection::Unconfirmed, MicState::Muted)
-            );
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Released, MicState::Muted)
-            );
-            assert_eq!(
-                privacy.tick_microphone(&inputs, Some(true), true)?.state,
-                MicState::Enabled
-            );
-            assert_eq!(state.borrow()[0].value, 0.55);
-
-            // 6. Enabled mic stays enabled when door becomes Unknown; Open -> Unknown stays muted until Closed.
-            let mut privacy = Privacy::load(&folder.join("case6.json"))?;
-            let (inputs, state) = make_inputs(0.65);
-            let mut door = Door::new();
-            door.ha = HaStatus::Connected;
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Released, MicState::Enabled)
-            );
-            door.observe(DoorState::Unknown, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Unconfirmed, MicState::Enabled)
-            );
-            door.observe(DoorState::Open, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Locked, MicState::Muted)
-            );
-            door.observe(DoorState::Unknown, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Unconfirmed, MicState::Muted)
-            );
-            door.observe(DoorState::Closed, now);
-            assert_eq!(
-                tick(&door, &mut privacy, &inputs, true, None)?,
-                (Protection::Released, MicState::Enabled)
-            );
-            assert_eq!(state.borrow()[0].value, 0.65);
-
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(folder);
-        result
     }
 
     #[test]

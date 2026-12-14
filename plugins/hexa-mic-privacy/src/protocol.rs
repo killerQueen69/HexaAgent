@@ -1,0 +1,298 @@
+//! NDJSON v1 protocol types for HexaAgent sidecar plugins.
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, Write};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_LINE_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    #[default]
+    Neutral,
+    Ok,
+    Warn,
+    Error,
+    Accent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiButtonKind {
+    Primary,
+    #[default]
+    Secondary,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaEntityKind {
+    Switch,
+    Button,
+    Sensor,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiDocument {
+    #[serde(default)]
+    pub hide_host_header: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sticky_top: Vec<UiNode>,
+    #[serde(default)]
+    pub nodes: Vec<UiNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiButton {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: UiButtonKind,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiToggleItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub subtitle: String,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiSelectOption {
+    pub id: String,
+    pub label: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIconState {
+    #[default]
+    Normal,
+    Muted,
+    Mixed,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTrayItem {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiNode {
+    SectionLabel {
+        title: String,
+    },
+    Banner {
+        #[serde(default)]
+        tone: Tone,
+        title: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        actions: Vec<UiButton>,
+    },
+    ToggleGroup {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        items: Vec<UiToggleItem>,
+    },
+    TextInput {
+        id: String,
+        label: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default)]
+        masked: bool,
+        #[serde(default)]
+        submit_label: Option<String>,
+    },
+    Select {
+        id: String,
+        label: String,
+        #[serde(default)]
+        options: Vec<UiSelectOption>,
+        #[serde(default)]
+        selected: String,
+    },
+    ButtonRow {
+        buttons: Vec<UiButton>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginNotifyAction {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaEntitySpec {
+    pub id: String,
+    pub kind: HaEntityKind,
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginMessage {
+    Ready {
+        protocol: u32,
+        #[serde(default)]
+        status: String,
+    },
+    Status {
+        badge: String,
+        #[serde(default)]
+        tone: Tone,
+        #[serde(default)]
+        detail: String,
+    },
+    Ui {
+        doc: UiDocument,
+    },
+    Tray {
+        #[serde(default)]
+        item: Option<PluginTrayItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_state: Option<TrayIconState>,
+    },
+    Notify {
+        id: String,
+        title: String,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        sound: bool,
+        #[serde(default)]
+        actions: Vec<PluginNotifyAction>,
+    },
+    HaRegister {
+        #[serde(default)]
+        entities: Vec<HaEntitySpec>,
+        #[serde(default = "default_true")]
+        plugin_switch: bool,
+    },
+    HaState {
+        id: String,
+        state: String,
+    },
+    RegisterHotkey {
+        id: String,
+        chord: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMessage {
+    Init {
+        data_dir: String,
+        host_version: String,
+    },
+    Action {
+        id: String,
+    },
+    Toggle {
+        id: String,
+        value: bool,
+    },
+    Input {
+        id: String,
+        value: String,
+    },
+    Select {
+        id: String,
+        value: String,
+    },
+    HaCommand {
+        id: String,
+        payload: String,
+    },
+    HaConfig {
+        url: String,
+        token: String,
+    },
+    HotkeyPressed {
+        id: String,
+    },
+    HotkeyResult {
+        id: String,
+        ok: bool,
+        #[serde(default)]
+        error: String,
+    },
+    Shutdown,
+    #[serde(other)]
+    Unknown,
+}
+
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !exceeded {
+                return Ok(None);
+            }
+            break;
+        }
+        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !exceeded {
+            if buf.len() + consume > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..consume]);
+            }
+        }
+        reader.consume(consume);
+        if found_newline {
+            break;
+        }
+    }
+    if exceeded {
+        bail!("NDJSON line exceeded {max_bytes} byte limit");
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8(buf)?))
+}
+
+pub fn write_message<W: Write>(writer: &mut W, msg: &PluginMessage) -> Result<()> {
+    let line = serde_json::to_string(msg)?;
+    writer.write_all(line.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}

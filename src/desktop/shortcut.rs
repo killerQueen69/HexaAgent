@@ -1,6 +1,8 @@
 #[cfg(windows)]
 use super::windows_shortcut::{self, Manager as GlobalHotKeyManager};
-use crate::{logging::log, shortcut_config, shortcut_config::HaBinding};
+use crate::{
+    logging::log, plugins::protocol::PluginId, shortcut_config, shortcut_config::HaBinding,
+};
 use anyhow::{Context, Result};
 use global_hotkey::{GlobalHotKeyEvent, hotkey::HotKey};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -11,18 +13,25 @@ use std::path::Path;
 // the previous shortcut registered. No global keyboard hook is needed.
 pub(super) struct Shortcut {
     manager: GlobalHotKeyManager,
-    key: Option<HotKey>,
-    pub(super) binding: String,
     ha: Vec<HaRegistration>,
-    #[cfg(target_os = "macos")]
-    held: bool,
+    plugins: Vec<PluginRegistration>,
 }
+
 struct HaRegistration {
     binding: HaBinding,
     key: HotKey,
     #[cfg(target_os = "macos")]
     held: bool,
 }
+
+struct PluginRegistration {
+    plugin_id: PluginId,
+    id: String,
+    key: HotKey,
+    #[cfg(target_os = "macos")]
+    held: bool,
+}
+
 impl Shortcut {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
@@ -30,52 +39,11 @@ impl Shortcut {
             manager: GlobalHotKeyManager::new().context("Cannot initialize global shortcuts")?,
             #[cfg(windows)]
             manager: GlobalHotKeyManager,
-            key: None,
-            binding: String::new(),
             ha: Vec::new(),
-            #[cfg(target_os = "macos")]
-            held: false,
+            plugins: Vec::new(),
         })
     }
-    pub(super) fn change(&mut self, binding: &str) -> Result<()> {
-        let next = if binding.is_empty() {
-            None
-        } else {
-            Some(shortcut_config::parse_native(binding)?)
-        };
-        let next_id = next.map(native_id).transpose()?;
-        if self.key.map(native_id).transpose()? == next_id {
-            self.binding = binding.to_owned();
-            return Ok(());
-        }
-        if let Some(id) = next_id {
-            anyhow::ensure!(
-                !self.ha.iter().any(|ha| native_id(ha.key).ok() == Some(id)),
-                "Shortcut already assigned"
-            );
-        }
-        // Register first, so a conflicting binding never removes the working one.
-        if let Some(key) = next {
-            self.manager
-                .register(key)
-                .context("Cannot register shortcut")?;
-        }
-        if let Some(old) = self.key
-            && let Err(e) = self.manager.unregister(old)
-        {
-            if let Some(key) = next {
-                let _ = self.manager.unregister(key);
-            }
-            return Err(e).context("Cannot unregister previous shortcut");
-        }
-        self.key = next;
-        self.binding = binding.to_owned();
-        #[cfg(target_os = "macos")]
-        {
-            self.held = false;
-        }
-        Ok(())
-    }
+
     pub(super) fn replace_ha(
         &mut self,
         old: Option<&HaBinding>,
@@ -98,13 +66,12 @@ impl Shortcut {
         let key = shortcut_config::parse_native(&binding.chord)?;
         let id = native_id(key)?;
         anyhow::ensure!(
-            self.key.is_none_or(|mic| native_id(mic).ok() != Some(id)),
-            "Shortcut already assigned"
-        );
-        anyhow::ensure!(
             self.ha.iter().enumerate().all(|(index, registered)| {
                 Some(index) == old_index || native_id(registered.key).ok() != Some(id)
-            }),
+            }) && self
+                .plugins
+                .iter()
+                .all(|registered| native_id(registered.key).ok() != Some(id)),
             "Shortcut already assigned"
         );
         if let Some(index) = old_index {
@@ -137,6 +104,74 @@ impl Shortcut {
         Ok(())
     }
 
+    pub(super) fn set_plugin_hotkey(
+        &mut self,
+        plugin_id: &PluginId,
+        action_id: &str,
+        chord: &str,
+    ) -> Result<()> {
+        let old_index = self
+            .plugins
+            .iter()
+            .position(|r| &r.plugin_id == plugin_id && r.id == action_id);
+        let trimmed = chord.trim();
+        if trimmed.is_empty() {
+            if let Some(index) = old_index {
+                let old = self.plugins.remove(index);
+                let _ = self.manager.unregister(old.key);
+            }
+            return Ok(());
+        }
+        let key = shortcut_config::parse_native(trimmed)?;
+        let id = native_id(key)?;
+        if let Some(index) = old_index
+            && native_id(self.plugins[index].key).ok() == Some(id)
+        {
+            #[cfg(target_os = "macos")]
+            {
+                self.plugins[index].held = false;
+            }
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.ha.iter().all(|ha| native_id(ha.key).ok() != Some(id))
+                && self.plugins.iter().enumerate().all(|(index, reg)| {
+                    Some(index) == old_index || native_id(reg.key).ok() != Some(id)
+                }),
+            "Shortcut already assigned"
+        );
+        self.manager
+            .register(key)
+            .context("Cannot register plugin shortcut")?;
+        if let Some(index) = old_index {
+            if let Err(error) = self.manager.unregister(self.plugins[index].key) {
+                let _ = self.manager.unregister(key);
+                return Err(error).context("Cannot unregister previous plugin shortcut");
+            }
+            self.plugins.remove(index);
+        }
+        self.plugins.push(PluginRegistration {
+            plugin_id: plugin_id.clone(),
+            id: action_id.to_owned(),
+            key,
+            #[cfg(target_os = "macos")]
+            held: false,
+        });
+        Ok(())
+    }
+
+    pub(super) fn clear_plugin_hotkeys(&mut self, plugin_id: &PluginId) {
+        let mut idx = 0;
+        while idx < self.plugins.len() {
+            if &self.plugins[idx].plugin_id == plugin_id {
+                let reg = self.plugins.remove(idx);
+                let _ = self.manager.unregister(reg.key);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     pub(super) fn pressed_ha(&mut self, event: GlobalHotKeyEvent) -> Option<HaBinding> {
         let registration = self
             .ha
@@ -165,34 +200,41 @@ impl Shortcut {
             }
         }
     }
-    #[cfg(windows)]
-    pub(super) fn pressed(&self, event: GlobalHotKeyEvent) -> bool {
-        self.key.and_then(windows_shortcut::event_id) == Some(event.id)
-    }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn pressed(&self, event: GlobalHotKeyEvent) -> bool {
-        self.key.map(|key| key.id()) == Some(event.id) && event.state == HotKeyState::Pressed
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn pressed(&mut self, event: GlobalHotKeyEvent) -> bool {
-        if self.key.and_then(|key| native_id(key).ok()) != Some(event.id) {
-            return false;
+    pub(super) fn pressed_plugin(
+        &mut self,
+        event: GlobalHotKeyEvent,
+    ) -> Option<(PluginId, String)> {
+        let registration = self
+            .plugins
+            .iter_mut()
+            .find(|reg| native_id(reg.key).ok() == Some(event.id))?;
+        #[cfg(windows)]
+        {
+            Some((registration.plugin_id.clone(), registration.id.clone()))
         }
-        match event.state {
-            HotKeyState::Pressed if !self.held => {
-                self.held = true;
-                true
-            }
-            HotKeyState::Pressed => false,
-            HotKeyState::Released => {
-                self.held = false;
-                false
+        #[cfg(target_os = "linux")]
+        {
+            (event.state == HotKeyState::Pressed)
+                .then(|| (registration.plugin_id.clone(), registration.id.clone()))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match event.state {
+                HotKeyState::Pressed if !registration.held => {
+                    registration.held = true;
+                    Some((registration.plugin_id.clone(), registration.id.clone()))
+                }
+                HotKeyState::Pressed => None,
+                HotKeyState::Released => {
+                    registration.held = false;
+                    None
+                }
             }
         }
     }
 }
+
 pub(super) fn shortcut_problem(error: &anyhow::Error) -> String {
     match error.downcast_ref::<global_hotkey::Error>() {
         Some(global_hotkey::Error::AlreadyRegistered(_)) => {
@@ -204,13 +246,14 @@ pub(super) fn shortcut_problem(error: &anyhow::Error) -> String {
         _ => error.to_string(),
     }
 }
+
 impl Drop for Shortcut {
     fn drop(&mut self) {
-        if let Some(key) = self.key {
-            let _ = self.manager.unregister(key);
-        }
         for ha in &self.ha {
             let _ = self.manager.unregister(ha.key);
+        }
+        for reg in &self.plugins {
+            let _ = self.manager.unregister(reg.key);
         }
     }
 }
@@ -259,24 +302,5 @@ pub(super) fn apply_ha(
         return Err(error).context("Could not persist Home Assistant shortcuts");
     }
     *bindings = updated;
-    Ok(())
-}
-pub(super) fn apply_binding(
-    shortcut: &mut Option<Shortcut>,
-    path: &Path,
-    binding: &str,
-) -> Result<()> {
-    if shortcut.is_none() {
-        *shortcut = Some(Shortcut::new()?);
-    }
-    let h = shortcut.as_mut().expect("shortcut initialized");
-    let old = h.binding.clone();
-    h.change(binding)?;
-    if let Err(e) = shortcut_config::save(path, binding) {
-        if let Err(rollback) = h.change(&old) {
-            log(path, &format!("Shortcut rollback failed: {rollback:#}"));
-        }
-        return Err(e).context("Could not persist shortcut");
-    }
     Ok(())
 }

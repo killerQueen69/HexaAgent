@@ -83,6 +83,8 @@ pub struct FlowConfig {
     pub ha_expose_status: bool,
     #[serde(default = "default_true")]
     pub ha_expose_last_match: bool,
+    #[serde(default = "default_true")]
+    pub mcp_enabled: bool,
     #[serde(default)]
     pub watched_folders: Vec<WatchedFolder>,
     #[serde(default)]
@@ -102,6 +104,7 @@ impl Default for FlowConfig {
             ha_expose_switch: true,
             ha_expose_status: true,
             ha_expose_last_match: true,
+            mcp_enabled: true,
             watched_folders: Vec::new(),
             rules: Vec::new(),
         }

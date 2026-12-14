@@ -24,7 +24,10 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -37,11 +40,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use uuid::Uuid;
 
-const SMALL_BODY_LIMIT: usize = 512 * 1024;
+const SMALL_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_TEXT_MESSAGE_BYTES: u64 = 1024 * 1024;
-const WRITE_BUFFER_BYTES: usize = 256 * 1024;
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
-const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_CONNS: usize = 32;
 
@@ -99,9 +102,39 @@ struct ActiveSession {
     saved_paths: Vec<PathBuf>,
     received_texts: Vec<String>,
     total_bytes: u64,
-    received_bytes: u64,
-    last_activity: Instant,
+    received_bytes: Arc<AtomicU64>,
+    started_at: Instant,
+    last_activity_secs: Arc<AtomicU64>,
+    finalizing: Arc<AtomicUsize>,
     cancel: CancellationToken,
+}
+
+impl ActiveSession {
+    fn touch(&self) {
+        self.last_activity_secs
+            .store(self.started_at.elapsed().as_secs(), Ordering::Relaxed);
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        let now = self.started_at.elapsed().as_secs();
+        let last = self.last_activity_secs.load(Ordering::Relaxed);
+        Duration::from_secs(now.saturating_sub(last))
+    }
+}
+
+struct FinalizeGuard(Arc<AtomicUsize>);
+
+impl FinalizeGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for FinalizeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct ServerShared {
@@ -151,11 +184,18 @@ impl ServerShared {
     /// (e.g. sender abandoned after `prepare-upload` without uploading or calling `/cancel`).
     pub async fn expire_stale_session(&self) -> bool {
         let mut guard = self.active.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|s| s.last_activity.elapsed() >= SESSION_IDLE_TIMEOUT)
-            && let Some(session) = guard.take()
+        if guard.as_ref().is_some_and(|s| {
+            s.finalizing.load(Ordering::Acquire) == 0 && s.idle_elapsed() >= SESSION_IDLE_TIMEOUT
+        }) && let Some(session) = guard.take()
         {
+            eprintln!(
+                "localsend receive session {} from {} timed out after {}s idle ({}/{} bytes)",
+                session.session_id,
+                session.sender_alias,
+                session.idle_elapsed().as_secs(),
+                session.received_bytes.load(Ordering::Relaxed),
+                session.total_bytes
+            );
             session.cancel.cancel();
             let _ = self.events.send(ServerEvent::ReceiveFailed {
                 reason: "Transfer timed out".into(),
@@ -216,12 +256,25 @@ pub async fn spawn_https_server(
             let conn_cancel = cancel.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                let _ = stream.set_nodelay(true);
+                let ka = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(30))
+                    .with_interval(Duration::from_secs(15));
+                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&ka);
                 let tls_res = tokio::select! {
                     _ = conn_cancel.cancelled() => return,
                     r = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => r,
                 };
-                let Ok(Ok(tls_stream)) = tls_res else {
-                    return;
+                let tls_stream = match tls_res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
+                        eprintln!("localsend TLS handshake from {peer_addr} failed: {err}");
+                        return;
+                    }
+                    Err(_) => {
+                        eprintln!("localsend TLS handshake from {peer_addr} timed out");
+                        return;
+                    }
                 };
                 let io = TokioIo::new(tls_stream);
                 let svc =
@@ -230,7 +283,11 @@ pub async fn spawn_https_server(
                 let conn = builder.serve_connection(io, svc);
                 tokio::select! {
                     _ = conn_cancel.cancelled() => {}
-                    _ = conn => {}
+                    res = conn => {
+                        if let Err(err) = res {
+                            eprintln!("localsend HTTP connection from {peer_addr} ended with error: {err}");
+                        }
+                    }
                 }
             });
         }
@@ -417,6 +474,9 @@ async fn handle_prepare_upload(
         match tokio::time::timeout(APPROVAL_TIMEOUT, rx).await {
             Ok(Ok(PrepareDecision::Accept(ids))) => ids,
             Err(_) => {
+                eprintln!(
+                    "localsend incoming offer {session_id} from {sender_alias} ({peer_ip}) timed out waiting for approval"
+                );
                 let _ = shared.events.send(ServerEvent::OfferExpired {
                     session_id: session_id.clone(),
                 });
@@ -473,8 +533,10 @@ async fn handle_prepare_upload(
         saved_paths: Vec::new(),
         received_texts,
         total_bytes,
-        received_bytes: 0,
-        last_activity: Instant::now(),
+        received_bytes: Arc::new(AtomicU64::new(0)),
+        started_at: Instant::now(),
+        last_activity_secs: Arc::new(AtomicU64::new(0)),
+        finalizing: Arc::new(AtomicUsize::new(0)),
         cancel: CancellationToken::new(),
     });
 
@@ -501,7 +563,7 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
         );
     };
 
-    let (fdto, cancel, total_bytes, base_received) = {
+    let (fdto, cancel, total_bytes, received_bytes, started_at, last_activity_secs, finalizing) = {
         let mut guard = shared.active.lock().await;
         let Some(sess) = guard.as_mut().filter(|s| s.session_id == session_id) else {
             return text_resp(StatusCode::FORBIDDEN, "text/plain", "Unknown session");
@@ -512,12 +574,15 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
         if expected_token != &token {
             return text_resp(StatusCode::FORBIDDEN, "text/plain", "Invalid token");
         }
-        sess.last_activity = Instant::now();
+        sess.touch();
         (
             fdto.clone(),
             sess.cancel.clone(),
             sess.total_bytes,
-            sess.received_bytes,
+            Arc::clone(&sess.received_bytes),
+            sess.started_at,
+            Arc::clone(&sess.last_activity_secs),
+            Arc::clone(&sess.finalizing),
         )
     };
 
@@ -559,8 +624,9 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
         {
             let mut guard = shared.active.lock().await;
             if let Some(sess) = guard.as_mut().filter(|s| s.session_id == session_id) {
-                sess.last_activity = Instant::now();
-                sess.received_bytes = sess.received_bytes.saturating_add(buf.len() as u64);
+                sess.touch();
+                sess.received_bytes
+                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
                 sess.completed_files.insert(file_id);
                 sess.received_texts.push(text);
                 if sess.completed_files.len() >= sess.tokens.len() {
@@ -599,68 +665,91 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
             );
         }
     };
-    let write_cap = (fdto.size as usize).clamp(4 * 1024, WRITE_BUFFER_BYTES);
+    let write_cap = fdto.size.clamp(4 * 1024, WRITE_BUFFER_BYTES as u64) as usize;
     let mut writer = BufWriter::with_capacity(write_cap, file);
-    let mut hasher = Sha256::new();
+    let expected_sha = verify_checksums
+        .then(|| fdto.sha256.as_deref().filter(|s| !s.is_empty()))
+        .flatten();
+    let mut hasher = expected_sha.is_some().then(Sha256::new);
     let mut file_bytes: u64 = 0;
     let mut last_emit = Instant::now();
     let mut body = req.into_body();
 
-    let stream_res: Result<(), StatusCode> = async {
+    let stream_res: Result<(), (StatusCode, String)> = async {
         loop {
             let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(StatusCode::CONFLICT),
+                _ = cancel.cancelled() => return Err((StatusCode::CONFLICT, "Cancelled".into())),
                 frame = body.frame() => frame,
             };
             let Some(frame) = next else {
                 break;
             };
-            let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+            let frame = frame
+                .map_err(|err| (StatusCode::BAD_REQUEST, format!("body read error: {err}")))?;
             if let Ok(chunk) = frame.into_data()
                 && !chunk.is_empty()
             {
-                hasher.update(&chunk);
-                writer
-                    .write_all(&chunk)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                file_bytes = file_bytes.saturating_add(chunk.len() as u64);
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&chunk);
+                }
+                writer.write_all(&chunk).await.map_err(|err| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("disk write error: {err}"),
+                    )
+                })?;
+                let n = chunk.len() as u64;
+                file_bytes = file_bytes.saturating_add(n);
+                let total_received = received_bytes.fetch_add(n, Ordering::Relaxed) + n;
+                last_activity_secs.store(started_at.elapsed().as_secs(), Ordering::Relaxed);
                 if last_emit.elapsed() >= Duration::from_millis(150) {
                     last_emit = Instant::now();
-                    if let Ok(mut guard) = shared.active.try_lock()
-                        && let Some(sess) = guard.as_mut().filter(|s| s.session_id == session_id)
-                    {
-                        sess.last_activity = last_emit;
-                    }
                     let _ = shared.events.send(ServerEvent::ReceiveProgress {
                         file_name: safe_name.clone(),
-                        received_bytes: base_received.saturating_add(file_bytes),
+                        received_bytes: total_received,
                         total_bytes,
                     });
                 }
             }
         }
-        writer
-            .flush()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(())
     }
     .await;
 
-    drop(writer);
-    if let Err(code) = stream_res {
+    if let Err((code, detail)) = stream_res {
+        drop(writer);
         let _ = tokio::fs::remove_file(&part_path).await;
+        eprintln!(
+            "localsend upload failed for {safe_name} ({file_bytes}/{} bytes): {detail}",
+            fdto.size
+        );
         if code != StatusCode::CONFLICT {
             shared
                 .fail_session(&session_id, format!("Upload interrupted for {safe_name}"))
                 .await;
         }
-        return text_resp(code, "text/plain", "Upload interrupted");
+        return text_resp(code, "text/plain", format!("Upload interrupted: {detail}"));
     }
 
-    if verify_checksums && let Some(expected_sha) = fdto.sha256.as_deref().filter(|s| !s.is_empty())
-    {
+    // Protect flush + file close + rename from idle session expiration on multi-GB files.
+    let _finalize_guard = FinalizeGuard::enter(Arc::clone(&finalizing));
+    last_activity_secs.store(started_at.elapsed().as_secs(), Ordering::Relaxed);
+    if let Err(err) = writer.flush().await {
+        drop(writer);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        eprintln!("localsend flush failed for {safe_name}: {err}");
+        shared
+            .fail_session(&session_id, format!("Failed to flush {safe_name}: {err}"))
+            .await;
+        return text_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            format!("Flush failed: {err}"),
+        );
+    }
+    drop(writer);
+
+    if let (Some(expected_sha), Some(hasher)) = (expected_sha, hasher) {
         let actual: String = hasher
             .finalize()
             .iter()
@@ -668,6 +757,7 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
             .collect();
         if !actual.eq_ignore_ascii_case(expected_sha) {
             let _ = tokio::fs::remove_file(&part_path).await;
+            eprintln!("localsend SHA-256 mismatch for {safe_name}");
             shared
                 .fail_session(&session_id, format!("SHA-256 mismatch for {safe_name}"))
                 .await;
@@ -678,6 +768,7 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
     let final_path = unique_path(&save_dir, &safe_name);
     if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
         let _ = tokio::fs::remove_file(&part_path).await;
+        eprintln!("localsend rename failed for {safe_name}: {err}");
         shared
             .fail_session(
                 &session_id,
@@ -690,18 +781,18 @@ async fn handle_upload(req: Request<Incoming>, shared: &ServerShared) -> Respons
             format!("Failed to finalize file: {err}"),
         );
     }
+    last_activity_secs.store(started_at.elapsed().as_secs(), Ordering::Relaxed);
 
     let mut finished_event = None;
     {
         let mut guard = shared.active.lock().await;
         if let Some(sess) = guard.as_mut().filter(|s| s.session_id == session_id) {
-            sess.last_activity = Instant::now();
-            sess.received_bytes = sess.received_bytes.saturating_add(file_bytes);
+            sess.touch();
             sess.completed_files.insert(file_id);
             sess.saved_paths.push(final_path);
             let _ = shared.events.send(ServerEvent::ReceiveProgress {
                 file_name: safe_name,
-                received_bytes: sess.received_bytes,
+                received_bytes: sess.received_bytes.load(Ordering::Relaxed),
                 total_bytes: sess.total_bytes,
             });
             if sess.completed_files.len() >= sess.tokens.len() {

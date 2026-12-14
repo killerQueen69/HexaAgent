@@ -2,6 +2,8 @@
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod agent;
 mod atomic_file;
+// ponytail: mic read/write helpers remain in audio/* for shared cross-platform Input; core uses capture_clients() for MicrophoneUse.
+#[allow(dead_code)]
 mod audio;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod camera;
@@ -21,7 +23,6 @@ mod macos_key_access;
 mod mqtt_config;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod plugins;
-mod privacy;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod shortcut_config;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

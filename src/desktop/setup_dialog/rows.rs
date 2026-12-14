@@ -1,41 +1,30 @@
 //! Page row builders and status summaries for the setup/settings dialog.
 use super::super::commands_dialog::{command_kind_label, command_summary};
 use super::super::dialog_canvas::{BadgeTone, MessageTone};
-use super::super::focus_target::Target;
 use super::super::indicator::{TrayItem, ha_label};
 use super::super::mqtt_dialog::Group;
 use super::super::notifications::{NotificationCategory, NotificationPreferences};
 use super::plugin_page::tone_to_badge;
 use super::{
     Action, Buttons, COMMANDS_PER_PAGE, NotificationState, OptionButton, Page, Row,
-    SHORTCUTS_PER_PAGE, TARGETS_PER_PAGE, View,
+    SHORTCUTS_PER_PAGE, View,
 };
-use crate::{
-    agent::MqttStatus, mqtt_config::ExposurePreset, plugins::PluginState, privacy::MicState,
-};
+use crate::{agent::MqttStatus, mqtt_config::ExposurePreset, plugins::PluginState};
 use std::borrow::Cow;
 
 impl View {
-    pub(super) fn status_badges(&self) -> [(&'static str, &'static str, BadgeTone); 4] {
+    pub(super) fn status_badges(&self) -> [(&'static str, &'static str, BadgeTone); 3] {
         let mic = if self.failed {
             ("Mic", "Stopped", BadgeTone::Error)
         } else {
-            match self.status.as_ref() {
+            match self.status.as_ref().and_then(|s| s.capture.in_use()) {
+                Some(true) => ("Mic", "In use", BadgeTone::Accent),
+                Some(false) => ("Mic", "Idle", BadgeTone::Success),
                 None => ("Mic", "Checking", BadgeTone::Muted),
-                Some(s) => match s.mic {
-                    MicState::Muted => ("Mic", "Muted", BadgeTone::Warning),
-                    MicState::Mixed => ("Mic", "Partial", BadgeTone::Warning),
-                    MicState::Error => ("Mic", "Error", BadgeTone::Error),
-                    MicState::Unknown => ("Mic", "None", BadgeTone::Muted),
-                    MicState::Enabled if s.capture_active => ("Mic", "In use", BadgeTone::Accent),
-                    MicState::Enabled => ("Mic", "On", BadgeTone::Success),
-                },
             }
         };
         let ha = if !self.ha_configured {
             ("HA", "Off", BadgeTone::Muted)
-        } else if self.status.as_ref().is_some_and(|s| s.ha_offline) {
-            ("HA", "Offline", BadgeTone::Error)
         } else {
             use crate::home_assistant::HaStatus;
             match self.status.as_ref().map(|s| s.ha) {
@@ -62,121 +51,14 @@ impl View {
                 ) => ("MQTT", "Error", BadgeTone::Error),
             }
         };
-        let door = if !self.door_enabled {
-            ("Door", "Off", BadgeTone::Muted)
-        } else if let Some(s) = &self.status {
-            if s.locked {
-                ("Door", "Locked", BadgeTone::Warning)
-            } else if s.ha_offline {
-                ("Door", "Paused", BadgeTone::Error)
-            } else if !s.fresh {
-                ("Door", "Syncing", BadgeTone::Accent)
-            } else {
-                ("Door", "Ready", BadgeTone::Success)
-            }
-        } else {
-            ("Door", "On", BadgeTone::Success)
-        };
-        [mic, ha, mqtt, door]
+        [mic, ha, mqtt]
     }
 
     pub(super) fn header_action(&self) -> Option<OptionButton> {
         if self.failed {
             return Some(("Open log", Action::OpenLog));
         }
-        let status = self.status.as_ref()?;
-        if status.mic == MicState::Muted {
-            status
-                .can_unmute()
-                .then_some(("Unmute mic", Action::SetMicrophone(true)))
-        } else if matches!(status.mic, MicState::Enabled | MicState::Mixed) && !status.locked {
-            Some(("Mute mic", Action::SetMicrophone(false)))
-        } else {
-            None
-        }
-    }
-
-    fn door_buttons(&self) -> Buttons {
-        if self.failed {
-            return Vec::new();
-        }
-        let enabled = self.door_enabled;
-        let selected = self.door_sensor.is_some();
-        let choose = if !self.ha_configured {
-            ("Connect Home Assistant", Action::EditHa)
-        } else if selected {
-            ("Change door", Action::EditProtection)
-        } else {
-            ("Choose door", Action::EditProtection)
-        };
-        if enabled || (selected && self.ha_configured) {
-            vec![
-                choose,
-                (toggle_label(enabled), Action::SetDoorProtection(!enabled)),
-            ]
-        } else {
-            vec![choose]
-        }
-    }
-
-    pub(super) fn microphone(&self) -> (&'static str, &'static str, Buttons) {
-        if self.failed {
-            return (
-                "Unavailable",
-                "Restart once the startup issue is fixed.",
-                Vec::new(),
-            );
-        }
-        let Some(status) = self.status.as_ref() else {
-            return (
-                "Checking your microphone...",
-                "This may take a moment.",
-                Vec::new(),
-            );
-        };
-        let retry = ("Retry", Action::RetryAudio);
-        #[cfg(any(windows, target_os = "macos"))]
-        let recovery = vec![retry, ("Sound settings", Action::SoundSettings)];
-        #[cfg(target_os = "linux")]
-        let recovery = vec![retry];
-        match status.mic {
-            MicState::Unknown => ("No microphone detected", "Connect a microphone.", recovery),
-            MicState::Error => (
-                "Can't read microphone status",
-                "Check your audio input.",
-                recovery,
-            ),
-            mic => {
-                let state = match mic {
-                    MicState::Muted => "Muted",
-                    MicState::Mixed => "Some inputs are muted",
-                    _ if status.capture_active => "In use",
-                    _ if status.capture.complete => "Idle",
-                    _ => "Usage unknown",
-                };
-                let detail = if status.locked {
-                    if status.fresh {
-                        "Door privacy is active."
-                    } else {
-                        "Mic locked. Check the Home Assistant door sensor."
-                    }
-                } else {
-                    ""
-                };
-                let control = if status.can_unmute() && status.locked {
-                    Some(("Unmute temporarily", Action::SetMicrophone(true)))
-                } else if status.locked {
-                    None
-                } else if mic == MicState::Muted {
-                    status
-                        .can_unmute()
-                        .then_some(("Unmute", Action::SetMicrophone(true)))
-                } else {
-                    Some(("Mute", Action::SetMicrophone(false)))
-                };
-                (state, detail, control.into_iter().collect())
-            }
-        }
+        None
     }
 
     pub fn set_notification_prefs(&mut self, prefs: NotificationPreferences) {
@@ -287,14 +169,6 @@ impl View {
         if !self.ha_configured {
             return ("Server connection not set up", MessageTone::Muted);
         }
-        if let Some(status) = &self.status {
-            if status.ha_offline {
-                return ("Home Assistant is offline", MessageTone::Error);
-            }
-            if status.door_protection && status.fresh {
-                return ("Home Assistant connected", MessageTone::Success);
-            }
-        }
         if let Some(status) = self.status.as_ref().map(|s| s.ha) {
             use crate::home_assistant::HaStatus;
             match status {
@@ -323,8 +197,6 @@ impl View {
             }
             Page::Commands => self.rows_commands(),
             Page::Shortcuts => self.rows_shortcuts(),
-            Page::Microphone | Page::SetupPrivacy => self.rows_microphone(page),
-            Page::FocusTargets { kind, offset, .. } => self.rows_focus_targets(kind, offset),
             Page::Tray => self.rows_tray(),
             Page::Notifications => self.rows_notifications(),
             Page::Plugins => self.rows_plugins(),
@@ -346,7 +218,7 @@ impl View {
                 "Home Assistant server",
                 [
                     ha,
-                    "Connect for entity shortcuts, door privacy and Wake on LAN.",
+                    "Connect for entity shortcuts, Wake on LAN, and plugins.",
                 ],
                 ha_tone,
                 None,
@@ -490,21 +362,7 @@ impl View {
     }
 
     fn rows_shortcuts(&self) -> Vec<Row<'_>> {
-        let mut rows = vec![Row::simple(
-            "Microphone shortcut",
-            [
-                self.shortcut.detail.as_str(),
-                "Toggle microphone mute from the keyboard.",
-            ],
-            MessageTone::Muted,
-            Some(("Pinned", BadgeTone::Accent)),
-            btns([
-                (!self.failed && self.shortcut.enabled)
-                    .then_some(("Disable", Action::DisableShortcut)),
-                (!self.failed && self.shortcut.editable)
-                    .then_some(("Change shortcut", Action::ChangeShortcut)),
-            ]),
-        )];
+        let mut rows = Vec::new();
         if !self.ha_configured {
             rows.push(Row::simple(
                 "Home Assistant not connected",
@@ -577,148 +435,8 @@ impl View {
         rows
     }
 
-    fn rows_microphone(&self, page: Page) -> Vec<Row<'_>> {
-        let (microphone, detail, buttons) = self.microphone();
-        let released = self
-            .status
-            .as_ref()
-            .is_some_and(|status| status.mic_released);
-        // In Settings, the header status bar already displays live mic state & Mute/Unmute.
-        // Only show the dedicated Microphone row during onboarding or when recovery/override applies.
-        let show_mic_row = page == Page::SetupPrivacy
-            || self.failed
-            || self
-                .status
-                .as_ref()
-                .is_none_or(|s| s.locked || matches!(s.mic, MicState::Error | MicState::Unknown));
-        let mut rows = Vec::with_capacity(5);
-        if show_mic_row {
-            rows.push(Row::simple(
-                "Microphone",
-                [microphone, detail],
-                MessageTone::Muted,
-                None,
-                buttons,
-            ));
-        }
-        rows.extend([
-            Row::simple(
-                "Mute when a door opens",
-                [
-                    if self.door_enabled
-                        && self.status.as_ref().is_some_and(|status| status.ha_offline)
-                    {
-                        "Paused while Home Assistant is offline."
-                    } else if self.door_enabled {
-                        "On. The mic restores after the door closes."
-                    } else {
-                        "Off. Choose a door sensor to enable door privacy."
-                    },
-                    self.door_sensor.as_deref().unwrap_or(""),
-                ],
-                MessageTone::Muted,
-                None,
-                self.door_buttons(),
-            ),
-            Row::simple(
-                "Allow unmute while the door is open",
-                [
-                    if released {
-                        "Unmuted for this door opening."
-                    } else if self.allow_mic_override {
-                        "On. You can unmute for the current opening."
-                    } else {
-                        "Off. The mic stays muted while the door is open."
-                    },
-                    "The next door opening mutes the mic again.",
-                ],
-                MessageTone::Muted,
-                None,
-                btns([(!self.failed).then_some((
-                    toggle_label(self.allow_mic_override),
-                    Action::SetMicOverride(!self.allow_mic_override),
-                ))]),
-            ),
-            Row::simple(
-                "Switch desktop focus when a door opens",
-                [
-                    self.focus_target.as_ref().map_or("Off", Target::label),
-                    if self.focus_target.is_some() && !self.door_enabled {
-                        "Turn on door privacy to use this target."
-                    } else {
-                        "Choose a running app, window, or connected display."
-                    },
-                ],
-                MessageTone::Muted,
-                None,
-                if self.failed {
-                    Vec::new()
-                } else {
-                    btns([
-                        self.focus_target
-                            .as_ref()
-                            .map(|_| ("Turn off", Action::SetFocusTarget(None))),
-                        Some(("Choose target", Action::ChooseFocusTarget)),
-                    ])
-                },
-            ),
-        ]);
-        if self.focus_target.is_some() {
-            rows.push(Row::simple(
-                "Return to previous app when the door closes",
-                [if self.restore_focus { "On" } else { "Off" }, ""],
-                MessageTone::Muted,
-                None,
-                btns([(!self.failed).then_some((
-                    toggle_label(self.restore_focus),
-                    Action::SetRestoreFocus(!self.restore_focus),
-                ))]),
-            ));
-        }
-        rows
-    }
-
-    fn rows_focus_targets(
-        &self,
-        kind: super::super::focus_target::Kind,
-        offset: usize,
-    ) -> Vec<Row<'_>> {
-        let rows: Vec<_> = self
-            .targets(kind)
-            .skip(offset)
-            .take(TARGETS_PER_PAGE)
-            .map(|(index, target)| {
-                Row::simple(
-                    target.label(),
-                    [target.detail(), ""],
-                    MessageTone::Muted,
-                    None,
-                    vec![("Use", Action::SetFocusTarget(Some(index)))],
-                )
-            })
-            .collect();
-        if !rows.is_empty() {
-            return rows;
-        }
-        let (title, detail) = match &self.focus_targets {
-            None => ("Looking for desktop targets...", ""),
-            Some(Err(error)) => ("Desktop targets unavailable", error.as_str()),
-            Some(Ok(_)) => (
-                "No targets in this list",
-                "Open a window or connect a display, then refresh.",
-            ),
-        };
-        vec![Row::simple(
-            title,
-            [detail, ""],
-            MessageTone::Muted,
-            None,
-            Vec::new(),
-        )]
-    }
-
     fn rows_tray(&self) -> Vec<Row<'_>> {
-        let mut rows: Vec<Row<'_>> = TrayItem::ALL
+        TrayItem::ALL
             .into_iter()
             .map(|item| {
                 let shown = self.tray.get(item);
@@ -741,27 +459,7 @@ impl View {
                     vec![(button, Action::ShowTrayItem(item, !shown))],
                 )
             })
-            .collect();
-
-        for (index, plugin) in self.plugins.iter().enumerate() {
-            if !plugin.has_capability("tray") {
-                continue;
-            }
-            let shown = self.tray.plugin_shown(&plugin.id);
-            let (detail, button) = if shown {
-                ("Plugin status & toggle in menu", "Hide")
-            } else {
-                ("Hidden from menu", "Show")
-            };
-            rows.push(Row {
-                title: Cow::Borrowed(plugin.name.as_str()),
-                detail: [Cow::Borrowed(detail), Cow::Borrowed("")],
-                detail_tone: MessageTone::Muted,
-                status: None,
-                buttons: vec![(button, Action::ShowPluginTray(index, !shown))],
-            });
-        }
-        rows
+            .collect()
     }
 
     fn rows_notifications(&self) -> Vec<Row<'_>> {

@@ -25,6 +25,7 @@ jobs:
           cargo +stable fmt --all -- --check
           cargo +stable fmt --manifest-path plugins/hexa-localsend/Cargo.toml --all -- --check
           cargo +stable fmt --manifest-path plugins/hexa-flow/Cargo.toml --all -- --check
+          cargo +stable fmt --manifest-path plugins/hexa-mic-privacy/Cargo.toml --all -- --check
       - name: Read package version
         id: version
         env:
@@ -166,6 +167,29 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "plugins/hexa-flow/target/$env:TARGET/release/hexa-flow.exe" `
             "dist/hexa-flow-$env:PACKAGE_VERSION-$env:PLATFORM.exe"
+      - name: Test, lint, and build hexa-mic-privacy plugin
+        run: |
+          cargo +stable test --locked --manifest-path plugins/hexa-mic-privacy/Cargo.toml --target ${{ matrix.target }}
+          cargo +stable clippy --locked --manifest-path plugins/hexa-mic-privacy/Cargo.toml --target ${{ matrix.target }} --all-targets -- -D warnings
+          cargo +stable build --locked --release --manifest-path plugins/hexa-mic-privacy/Cargo.toml --target ${{ matrix.target }}
+      - name: Stage hexa-mic-privacy plugin binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          out="dist/hexa-mic-privacy-$PACKAGE_VERSION-$PLATFORM"
+          cp "plugins/hexa-mic-privacy/target/$TARGET/release/hexa-mic-privacy" "$out"
+          chmod 755 "$out"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            codesign --force --sign - "$out"
+          fi
+      - name: Stage hexa-mic-privacy plugin binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "plugins/hexa-mic-privacy/target/$env:TARGET/release/hexa-mic-privacy.exe" `
+            "dist/hexa-mic-privacy-$env:PACKAGE_VERSION-$env:PLATFORM.exe"
       - name: Build and check Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -245,5 +269,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/hexa-flow-${{ env.PACKAGE_VERSION }}-${{ matrix.platform }}${{ runner.os == 'Windows' && '.exe' || '' }}
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/hexa-mic-privacy-${{ env.PACKAGE_VERSION }}-${{ matrix.platform }}${{ runner.os == 'Windows' && '.exe' || '' }}
           archive: false
           if-no-files-found: error

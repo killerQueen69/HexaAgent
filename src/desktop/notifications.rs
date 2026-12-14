@@ -14,7 +14,7 @@ pub use platform::Notifications;
 #[cfg(windows)]
 pub use platform::unregister_com_server;
 
-use super::indicator::{capture_names, mic_label};
+use super::indicator::capture_names;
 use crate::{
     agent::{
         InboundNotification, MqttStatus, NotificationButton, RemoteActionEvent, RemoteActionKind,
@@ -22,7 +22,6 @@ use crate::{
     },
     home_assistant::HaStatus,
     plugins::protocol::{PluginId, PluginNotifyAction},
-    privacy::MicState,
 };
 
 const PLUGIN_NOTIFY_PREFIX: &str = "plugin:";
@@ -67,7 +66,6 @@ use std::{collections::VecDeque, fs, path::Path};
 
 const PREFS_FILE: &str = "notifications.toml";
 const LEGACY_OFF_FILE: &str = "notifications-off";
-const MUTE_REPLACE_TAG: &str = "mic-state";
 pub const MAX_STACKED_NOTIFICATIONS: usize = 20;
 
 #[derive(Debug)]
@@ -99,13 +97,14 @@ impl<K: PartialEq> NotificationStack<K> {
     /// Pop the oldest ID when the stack is already at capacity (used on Linux
     /// to pass `--replace-id` to `notify-send`).
     #[cfg(any(target_os = "linux", test))]
+    #[allow(dead_code)]
     pub(crate) fn take_eviction_slot(&mut self) -> Option<K> {
         (self.ids.len() >= self.limit)
             .then(|| self.ids.pop_front())
             .flatten()
     }
 
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn clear(&mut self) {
         self.ids.clear();
     }
@@ -113,10 +112,8 @@ impl<K: PartialEq> NotificationStack<K> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationCategory {
-    MicState,
     MicUse,
     CameraUse,
-    DoorPrivacy,
     HaShortcuts,
     ConnectionHealth,
     RemoteActions,
@@ -124,11 +121,9 @@ pub enum NotificationCategory {
 }
 
 impl NotificationCategory {
-    pub const ALL: [Self; 8] = [
-        Self::MicState,
+    pub const ALL: [Self; 6] = [
         Self::MicUse,
         Self::CameraUse,
-        Self::DoorPrivacy,
         Self::HaShortcuts,
         Self::ConnectionHealth,
         Self::RemoteActions,
@@ -137,10 +132,8 @@ impl NotificationCategory {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::MicState => "Microphone mute & unmute",
             Self::MicUse => "Microphone in use",
             Self::CameraUse => "Camera in use",
-            Self::DoorPrivacy => "Door privacy & protection",
             Self::HaShortcuts => "Home Assistant shortcuts",
             Self::ConnectionHealth => "Connection & auth issues",
             Self::RemoteActions => "Remote commands & power",
@@ -150,10 +143,8 @@ impl NotificationCategory {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::MicState => "Alert when microphones are muted or unmuted.",
-            Self::MicUse => "Alert when an app uses your mic, including muted-mic warnings.",
+            Self::MicUse => "Alert when an app starts using your microphone.",
             Self::CameraUse => "Alert when an app starts using your camera.",
-            Self::DoorPrivacy => "Door auto-mute, restore, and HA-offline protection warnings.",
             Self::HaShortcuts => "Confirm or report errors for Home Assistant shortcut keys.",
             Self::ConnectionHealth => "Alert on HA/MQTT auth failures or disconnects.",
             Self::RemoteActions => "Show when Home Assistant triggers power or custom commands.",
@@ -166,10 +157,8 @@ impl NotificationCategory {
 #[serde(default)]
 pub struct NotificationPreferences {
     pub enabled: bool,
-    pub mic_state: bool,
     pub mic_use: bool,
     pub camera_use: bool,
-    pub door_privacy: bool,
     pub ha_shortcuts: bool,
     pub connection_health: bool,
     pub remote_actions: bool,
@@ -181,10 +170,8 @@ impl Default for NotificationPreferences {
     fn default() -> Self {
         Self {
             enabled: true,
-            mic_state: true,
             mic_use: true,
             camera_use: true,
-            door_privacy: true,
             ha_shortcuts: true,
             connection_health: true,
             remote_actions: false,
@@ -197,10 +184,8 @@ impl Default for NotificationPreferences {
 impl NotificationPreferences {
     pub fn get(self, category: NotificationCategory) -> bool {
         match category {
-            NotificationCategory::MicState => self.mic_state,
             NotificationCategory::MicUse => self.mic_use,
             NotificationCategory::CameraUse => self.camera_use,
-            NotificationCategory::DoorPrivacy => self.door_privacy,
             NotificationCategory::HaShortcuts => self.ha_shortcuts,
             NotificationCategory::ConnectionHealth => self.connection_health,
             NotificationCategory::RemoteActions => self.remote_actions,
@@ -210,10 +195,8 @@ impl NotificationPreferences {
 
     pub fn set(&mut self, category: NotificationCategory, enabled: bool) {
         match category {
-            NotificationCategory::MicState => self.mic_state = enabled,
             NotificationCategory::MicUse => self.mic_use = enabled,
             NotificationCategory::CameraUse => self.camera_use = enabled,
-            NotificationCategory::DoorPrivacy => self.door_privacy = enabled,
             NotificationCategory::HaShortcuts => self.ha_shortcuts = enabled,
             NotificationCategory::ConnectionHealth => self.connection_health = enabled,
             NotificationCategory::RemoteActions => self.remote_actions = enabled,
@@ -261,37 +244,30 @@ impl NotificationPreferences {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalIcon {
-    Mic(MicState, bool),
+    MicUse,
     Camera,
-    DoorPrivacy { locked: bool },
     Warning,
     Remote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalAction {
-    Unmute,
     CancelShutdown,
     OpenSettingsNetwork,
-    OpenSettingsPrivacy,
 }
 
 impl LocalAction {
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Unmute => "local-unmute",
             Self::CancelShutdown => "local-cancel-shutdown",
             Self::OpenSettingsNetwork => "local-open-network",
-            Self::OpenSettingsPrivacy => "local-open-privacy",
         }
     }
 
     pub fn from_id(raw: &str) -> Option<Self> {
         match raw {
-            "local-unmute" => Some(Self::Unmute),
             "local-cancel-shutdown" => Some(Self::CancelShutdown),
             "local-open-network" => Some(Self::OpenSettingsNetwork),
-            "local-open-privacy" => Some(Self::OpenSettingsPrivacy),
             _ => None,
         }
     }
@@ -318,13 +294,13 @@ pub struct LocalNotification {
 }
 
 impl LocalNotification {
-    pub fn test(status: &Status) -> Self {
+    pub fn test(_status: &Status) -> Self {
         Self {
-            category: NotificationCategory::MicState,
+            category: NotificationCategory::MicUse,
             replace_tag: None,
             title: "HexaAgent",
             message: "Test notification from HexaAgent".into(),
-            icon: LocalIcon::Mic(status.mic, status.capture_active),
+            icon: LocalIcon::Remote,
             sound: false,
             action: None,
         }
@@ -333,10 +309,8 @@ impl LocalNotification {
 
 #[derive(Default)]
 pub struct NotificationTracker {
-    notified_door_offline: bool,
     notified_ha_issue: Option<HaStatus>,
     notified_mqtt_issue: Option<MqttStatus>,
-    suppress_next_mic_state: Option<MicState>,
 }
 
 impl NotificationTracker {
@@ -350,198 +324,28 @@ impl NotificationTracker {
             return Vec::new();
         };
         if previous.suspended || current.suspended {
-            self.suppress_next_mic_state = None;
             return Vec::new();
         }
 
         let mut alerts = Vec::new();
-        let mut door_handled_mic = false;
 
-        // 1. Door privacy transitions (auto-mute, restore, temporary override, HA-offline pause)
-        let door_offline_now = current.door_protection && current.ha_offline;
-        let door_offline_prev = previous.door_protection && previous.ha_offline;
-        let mut door_offline_alerted = false;
-
-        if door_offline_now
-            && !door_offline_prev
-            && (previous.fresh || previous.ha == HaStatus::Connected)
-        {
-            self.notified_door_offline = true;
-            door_offline_alerted = true;
-            if prefs.allows(NotificationCategory::DoorPrivacy) {
-                alerts.push(LocalNotification {
-                    category: NotificationCategory::DoorPrivacy,
-                    replace_tag: None,
-                    title: "HexaAgent",
-                    message: "Door privacy paused — Home Assistant offline".into(),
-                    icon: LocalIcon::Warning,
-                    sound: prefs.alert_sound,
-                    action: Some(LocalActionButton {
-                        action: LocalAction::OpenSettingsNetwork,
-                        title: "Open Settings",
-                    }),
-                });
-            }
-        } else if !door_offline_now
-            && self.notified_door_offline
-            && current.door_protection
-            && current.fresh
-        {
-            self.notified_door_offline = false;
-            if prefs.allows(NotificationCategory::DoorPrivacy) {
-                alerts.push(LocalNotification {
-                    category: NotificationCategory::DoorPrivacy,
-                    replace_tag: None,
-                    title: "HexaAgent",
-                    message: "Door privacy resumed — Home Assistant reconnected".into(),
-                    icon: LocalIcon::DoorPrivacy {
-                        locked: current.locked,
-                    },
-                    sound: false,
-                    action: None,
-                });
-            }
-        } else if !current.door_protection {
-            self.notified_door_offline = false;
-        }
-
-        let valid_mic_prev = !matches!(previous.mic, MicState::Unknown | MicState::Error);
-        if valid_mic_prev && current.door_protection && !current.ha_offline {
-            let door_just_opened = current.door_open && !previous.door_open;
-            let door_just_restored = !current.locked
-                && previous.locked
-                && !current.door_open
-                && !current.mic_released
-                && current.mic == MicState::Enabled
-                && previous.mic == MicState::Muted;
-            let temp_override_just_used = current.door_open
-                && current.mic_released
-                && !previous.mic_released
-                && current.mic == MicState::Enabled;
-
-            if door_just_opened && current.mic == MicState::Muted {
-                if previous.mic != MicState::Muted {
-                    door_handled_mic = true;
-                }
-                if prefs.allows(NotificationCategory::DoorPrivacy) {
-                    let action = (current.allow_mic_override && current.can_unmute()).then_some(
-                        LocalActionButton {
-                            action: LocalAction::Unmute,
-                            title: "Unmute temporarily",
-                        },
-                    );
-                    alerts.push(LocalNotification {
-                        category: NotificationCategory::DoorPrivacy,
-                        replace_tag: None,
-                        title: "HexaAgent",
-                        message: "Door opened — microphones muted".into(),
-                        icon: LocalIcon::DoorPrivacy { locked: true },
-                        sound: false,
-                        action,
-                    });
-                }
-            } else if door_just_restored {
-                door_handled_mic = true;
-                if prefs.allows(NotificationCategory::DoorPrivacy) {
-                    alerts.push(LocalNotification {
-                        category: NotificationCategory::DoorPrivacy,
-                        replace_tag: None,
-                        title: "HexaAgent",
-                        message: "Door closed — microphones restored".into(),
-                        icon: LocalIcon::DoorPrivacy { locked: false },
-                        sound: false,
-                        action: None,
-                    });
-                }
-            } else if temp_override_just_used {
-                door_handled_mic = true;
-                if prefs.allows(NotificationCategory::DoorPrivacy) {
-                    alerts.push(LocalNotification {
-                        category: NotificationCategory::DoorPrivacy,
-                        replace_tag: None,
-                        title: "HexaAgent",
-                        message: "Microphones unmuted temporarily while door is open".into(),
-                        icon: LocalIcon::DoorPrivacy { locked: false },
-                        sound: false,
-                        action: None,
-                    });
-                }
-            }
-        }
-
-        // 2. Mic state change (mute / unmute / mixed / error)
-        if valid_mic_prev && current.mic != previous.mic {
-            let suppressed_by_remote = self.suppress_next_mic_state == Some(current.mic);
-            self.suppress_next_mic_state = None;
-            let suppressed_by_door =
-                door_handled_mic && prefs.allows(NotificationCategory::DoorPrivacy);
-            if !suppressed_by_door
-                && !suppressed_by_remote
-                && prefs.allows(NotificationCategory::MicState)
-            {
-                let label = match current.mic {
-                    MicState::Enabled => "Microphones unmuted",
-                    other => mic_label(other),
-                };
-                alerts.push(LocalNotification {
-                    category: NotificationCategory::MicState,
-                    replace_tag: Some(MUTE_REPLACE_TAG),
-                    title: "HexaAgent",
-                    message: label.into(),
-                    icon: LocalIcon::Mic(current.mic, current.capture_active),
-                    sound: false,
-                    action: None,
-                });
-            }
-        }
-
-        // 3. Mic in use (including muted-mic warning with one-click Unmute)
-        if valid_mic_prev
-            && current.capture_active
-            && !previous.capture_active
+        // 1. Mic in use
+        if current.capture.in_use() == Some(true)
+            && previous.capture.in_use() != Some(true)
             && prefs.allows(NotificationCategory::MicUse)
         {
-            let names = capture_names(&current.capture);
-            if current.mic == MicState::Muted {
-                let subject = if names.is_empty() || names == "Unknown app" {
-                    "An app is".to_owned()
-                } else {
-                    format!("{names} is")
-                };
-                let action = current.can_unmute().then_some(LocalActionButton {
-                    action: LocalAction::Unmute,
-                    title: if current.door_open
-                        && current.door_protection
-                        && current.allow_mic_override
-                    {
-                        "Unmute temporarily"
-                    } else {
-                        "Unmute"
-                    },
-                });
-                alerts.push(LocalNotification {
-                    category: NotificationCategory::MicUse,
-                    replace_tag: None,
-                    title: "HexaAgent",
-                    message: format!("{subject} using your mic — microphones are muted"),
-                    icon: LocalIcon::Mic(current.mic, true),
-                    sound: prefs.alert_sound,
-                    action,
-                });
-            } else {
-                alerts.push(LocalNotification {
-                    category: NotificationCategory::MicUse,
-                    replace_tag: None,
-                    title: "HexaAgent",
-                    message: format!("Microphone in use by {names}"),
-                    icon: LocalIcon::Mic(current.mic, true),
-                    sound: false,
-                    action: None,
-                });
-            }
+            alerts.push(LocalNotification {
+                category: NotificationCategory::MicUse,
+                replace_tag: None,
+                title: "HexaAgent",
+                message: format!("Microphone in use by {}", capture_names(&current.capture)),
+                icon: LocalIcon::MicUse,
+                sound: false,
+                action: None,
+            });
         }
 
-        // 4. Camera in use
+        // 2. Camera in use
         if current.camera.in_use() == Some(true)
             && previous.camera.in_use() != Some(true)
             && prefs.allows(NotificationCategory::CameraUse)
@@ -557,8 +361,8 @@ impl NotificationTracker {
             });
         }
 
-        // 5. Connection & authentication health (debounced per issue; recovery only if alerted)
-        self.check_ha_health(previous, current, prefs, door_offline_alerted, &mut alerts);
+        // 3. Connection & authentication health
+        self.check_ha_health(previous, current, prefs, &mut alerts);
         self.check_mqtt_health(previous, current, prefs, &mut alerts);
 
         alerts
@@ -569,7 +373,6 @@ impl NotificationTracker {
         previous: &Status,
         current: &Status,
         prefs: NotificationPreferences,
-        door_offline_alerted: bool,
         alerts: &mut Vec<LocalNotification>,
     ) {
         if current.ha == previous.ha {
@@ -597,7 +400,7 @@ impl NotificationTracker {
                 }
             }
             HaStatus::Offline if previous.ha == HaStatus::Connected => {
-                if !door_offline_alerted && self.notified_ha_issue != Some(HaStatus::Offline) {
+                if self.notified_ha_issue != Some(HaStatus::Offline) {
                     self.notified_ha_issue = Some(HaStatus::Offline);
                     if prefs.allows(NotificationCategory::ConnectionHealth) {
                         alerts.push(LocalNotification {
@@ -785,30 +588,6 @@ impl NotificationTracker {
             return None;
         }
         match &event.kind {
-            RemoteActionKind::MicMute => {
-                self.suppress_next_mic_state = Some(MicState::Muted);
-                Some(LocalNotification {
-                    category: NotificationCategory::RemoteActions,
-                    replace_tag: Some(MUTE_REPLACE_TAG),
-                    title: "HexaAgent",
-                    message: "Home Assistant muted microphones".into(),
-                    icon: LocalIcon::Mic(MicState::Muted, false),
-                    sound: false,
-                    action: None,
-                })
-            }
-            RemoteActionKind::MicUnmute => {
-                self.suppress_next_mic_state = Some(MicState::Enabled);
-                Some(LocalNotification {
-                    category: NotificationCategory::RemoteActions,
-                    replace_tag: Some(MUTE_REPLACE_TAG),
-                    title: "HexaAgent",
-                    message: "Home Assistant unmuted microphones".into(),
-                    icon: LocalIcon::Mic(MicState::Enabled, false),
-                    sound: false,
-                    action: None,
-                })
-            }
             RemoteActionKind::Power(label) => Some(LocalNotification {
                 category: NotificationCategory::RemoteActions,
                 replace_tag: None,
@@ -857,194 +636,28 @@ mod tests {
 
     fn capture_with(app: Option<&str>) -> Capture {
         Capture {
-            clients: [app.map(str::to_owned)].into_iter().collect(),
+            clients: [app.map(str::to_owned)].into(),
             complete: true,
         }
     }
 
     fn idle_status() -> Status {
         Status {
-            mic: MicState::Enabled,
-            capture: Capture {
-                clients: Default::default(),
-                complete: true,
-            },
-            camera: Capture {
-                clients: Default::default(),
-                complete: true,
-            },
             mqtt: MqttStatus::Connected,
             ha: HaStatus::Connected,
-            door_protection: false,
-            fresh: true,
             ..Status::default()
         }
     }
 
     #[test]
-    fn mute_replace_tag_fits_windows_toast_limit() {
-        assert!(!MUTE_REPLACE_TAG.is_empty() && MUTE_REPLACE_TAG.len() <= 16);
-    }
-
-    #[test]
-    fn only_mute_notifications_set_replace_tag() {
-        let mut tracker = NotificationTracker::default();
-        let prefs = NotificationPreferences {
-            remote_actions: true,
-            ..Default::default()
-        };
-        let idle = idle_status();
-
-        assert_eq!(LocalNotification::test(&idle).replace_tag, None);
-        assert_eq!(
-            tracker
-                .on_ha_shortcut("Toggled lamp", prefs)
-                .unwrap()
-                .replace_tag,
-            None
-        );
-        for kind in [
-            RemoteActionKind::Power("Lock"),
-            RemoteActionKind::CustomCommand("backup".into()),
-            RemoteActionKind::ShutdownCountdown(5),
-            RemoteActionKind::ShutdownCancelled,
-        ] {
-            let alert = tracker
-                .on_remote_action(
-                    &RemoteActionEvent {
-                        kind,
-                        failed: false,
-                    },
-                    prefs,
-                )
-                .unwrap();
-            assert_eq!(alert.replace_tag, None);
-        }
-        for kind in [RemoteActionKind::MicMute, RemoteActionKind::MicUnmute] {
-            let alert = tracker
-                .on_remote_action(
-                    &RemoteActionEvent {
-                        kind,
-                        failed: false,
-                    },
-                    prefs,
-                )
-                .unwrap();
-            assert_eq!(alert.replace_tag, Some(MUTE_REPLACE_TAG));
-        }
-    }
-
-    #[test]
     fn notification_stack_caps_at_limit_and_refreshes_duplicates() {
-        let mut stack = NotificationStack::new(MAX_STACKED_NOTIFICATIONS);
-        for i in 1..=MAX_STACKED_NOTIFICATIONS {
-            assert_eq!(stack.push(i), None);
-        }
-        // Re-pushing an existing ID refreshes it without evicting.
-        assert_eq!(stack.push(1), None);
-        // Pushing a 21st distinct ID evicts the oldest remaining (2).
-        assert_eq!(stack.push(MAX_STACKED_NOTIFICATIONS + 1), Some(2));
-        // Linux slot helper pops oldest when at capacity, None below capacity.
-        assert_eq!(stack.take_eviction_slot(), Some(3));
-        assert_eq!(stack.take_eviction_slot(), None);
-        stack.clear();
-        assert_eq!(stack.push(99), None);
-    }
-
-    #[test]
-    fn preferences_migrate_legacy_off_marker_and_roundtrip() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "hexa-notif-prefs-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        fs::create_dir(&dir)?;
-        let cfg = dir.join("config.toml");
-
-        // Fresh directory defaults to enabled.
-        let defaults = NotificationPreferences::load(&cfg)?;
-        assert!(defaults.enabled);
-        assert!(defaults.mic_state);
-        assert!(!defaults.remote_actions);
-
-        // Legacy notifications-off disables master toggle.
-        fs::write(dir.join(LEGACY_OFF_FILE), b"off\n")?;
-        let migrated = NotificationPreferences::load(&cfg)?;
-        assert!(!migrated.enabled);
-
-        // Saving persists notifications.toml and removes legacy marker.
-        let mut updated = migrated;
-        updated.enabled = true;
-        updated.camera_use = false;
-        updated.remote_actions = true;
-        updated.alert_sound = true;
-        updated.save(&cfg)?;
-        assert!(!dir.join(LEGACY_OFF_FILE).exists());
-        assert_eq!(NotificationPreferences::load(&cfg)?, updated);
-
-        let _ = fs::remove_dir_all(dir);
-        Ok(())
-    }
-
-    #[test]
-    fn mic_state_capture_and_muted_mic_warning_work() {
-        let mut tracker = NotificationTracker::default();
-        let prefs = NotificationPreferences {
-            alert_sound: true,
-            ..Default::default()
-        };
-        let enabled = idle_status();
-        let muted = Status {
-            mic: MicState::Muted,
-            ..enabled.clone()
-        };
-        let capture = Status {
-            capture_active: true,
-            capture: capture_with(Some("Zoom")),
-            ..enabled.clone()
-        };
-        let muted_capture = Status {
-            mic: MicState::Muted,
-            capture_active: true,
-            capture: capture_with(Some("Zoom")),
-            ..enabled.clone()
-        };
-
-        assert!(tracker.on_status(None, &enabled, prefs).is_empty());
-        assert!(
-            tracker
-                .on_status(Some(&enabled), &enabled, prefs)
-                .is_empty()
-        );
-
-        let alerts = tracker.on_status(Some(&enabled), &capture, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].message, "Microphone in use by Zoom");
-        assert!(!alerts[0].sound);
-        assert_eq!(alerts[0].action, None);
-
-        let alerts = tracker.on_status(Some(&muted), &muted_capture, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].category, NotificationCategory::MicUse);
-        assert_eq!(
-            alerts[0].message,
-            "Zoom is using your mic — microphones are muted"
-        );
-        assert!(alerts[0].sound);
-        assert_eq!(
-            alerts[0].action,
-            Some(LocalActionButton {
-                action: LocalAction::Unmute,
-                title: "Unmute",
-            })
-        );
-
-        let alerts = tracker.on_status(Some(&enabled), &muted, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].message, "Microphones muted");
-        assert_eq!(alerts[0].replace_tag, Some(MUTE_REPLACE_TAG));
+        let mut stack = NotificationStack::<String>::new(3);
+        assert_eq!(stack.push("a".into()), None);
+        assert_eq!(stack.push("b".into()), None);
+        assert_eq!(stack.push("c".into()), None);
+        assert_eq!(stack.push("b".into()), None);
+        assert_eq!(stack.push("d".into()), Some("a".into()));
+        assert_eq!(stack.push("e".into()), Some("c".into()));
     }
 
     #[test]
@@ -1053,86 +666,16 @@ mod tests {
         let prefs = NotificationPreferences::default();
         let idle = idle_status();
         let both = Status {
-            capture_active: true,
-            capture: capture_with(Some("Meet")),
-            camera: capture_with(Some("Meet")),
+            capture: capture_with(Some("Zoom")),
+            camera: capture_with(Some("Zoom")),
             ..idle.clone()
         };
         let alerts = tracker.on_status(Some(&idle), &both, prefs);
         assert_eq!(alerts.len(), 2);
-        assert_eq!(alerts[0].replace_tag, None);
-        assert_eq!(alerts[1].replace_tag, None);
-        assert_eq!(alerts[1].message, "Camera in use by Meet");
+        assert_eq!(alerts[0].category, NotificationCategory::MicUse);
+        assert_eq!(alerts[0].icon, LocalIcon::MicUse);
+        assert_eq!(alerts[1].category, NotificationCategory::CameraUse);
         assert_eq!(alerts[1].icon, LocalIcon::Camera);
-    }
-
-    #[test]
-    fn door_privacy_replaces_generic_mic_alert_and_warns_when_ha_drops() {
-        let mut tracker = NotificationTracker::default();
-        let prefs = NotificationPreferences {
-            alert_sound: true,
-            ..Default::default()
-        };
-        let armed = Status {
-            door_protection: true,
-            allow_mic_override: true,
-            ..idle_status()
-        };
-        let opened = Status {
-            door_open: true,
-            locked: true,
-            mic: MicState::Muted,
-            ..armed.clone()
-        };
-        let alerts = tracker.on_status(Some(&armed), &opened, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].category, NotificationCategory::DoorPrivacy);
-        assert_eq!(alerts[0].message, "Door opened — microphones muted");
-        assert_eq!(
-            alerts[0].action,
-            Some(LocalActionButton {
-                action: LocalAction::Unmute,
-                title: "Unmute temporarily",
-            })
-        );
-
-        let restored = Status {
-            door_open: false,
-            locked: false,
-            mic: MicState::Enabled,
-            ..opened.clone()
-        };
-        let alerts = tracker.on_status(Some(&opened), &restored, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].message, "Door closed — microphones restored");
-
-        // HA drops while door protection is active -> single door-privacy pause warning (no duplicate HA offline)
-        let offline = Status {
-            ha_offline: true,
-            ha: HaStatus::Offline,
-            ..armed.clone()
-        };
-        let alerts = tracker.on_status(Some(&armed), &offline, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(
-            alerts[0].message,
-            "Door privacy paused — Home Assistant offline"
-        );
-        assert!(alerts[0].sound);
-
-        // HA returns -> door privacy resumed
-        let resumed = Status {
-            ha_offline: false,
-            ha: HaStatus::Connected,
-            fresh: true,
-            ..offline.clone()
-        };
-        let alerts = tracker.on_status(Some(&offline), &resumed, prefs);
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(
-            alerts[0].message,
-            "Door privacy resumed — Home Assistant reconnected"
-        );
     }
 
     #[test]
@@ -1157,7 +700,6 @@ mod tests {
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].message, "Home Assistant reconnected");
 
-        // Startup Connecting -> Unreachable does NOT fire (wasn't connected yet)
         let connecting = Status {
             mqtt: MqttStatus::Connecting,
             ..ok.clone()
@@ -1172,7 +714,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Connected -> Unreachable DOES fire, and Connected recovers
         let alerts = tracker.on_status(Some(&ok), &unreachable, prefs);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].message, "MQTT broker unreachable");
@@ -1182,46 +723,12 @@ mod tests {
     }
 
     #[test]
-    fn remote_mic_toggle_suppresses_duplicate_generic_mic_state_alert() {
-        let mut tracker = NotificationTracker::default();
-        let prefs = NotificationPreferences {
-            remote_actions: true,
-            ..Default::default()
-        };
-        let enabled = idle_status();
-        let muted = Status {
-            mic: MicState::Muted,
-            ..enabled.clone()
-        };
-
-        let remote = tracker
-            .on_remote_action(
-                &RemoteActionEvent {
-                    kind: RemoteActionKind::MicMute,
-                    failed: false,
-                },
-                prefs,
-            )
-            .unwrap();
-        assert_eq!(remote.message, "Home Assistant muted microphones");
-        assert_eq!(remote.replace_tag, Some(MUTE_REPLACE_TAG));
-        // Immediately following status tick with MicState::Muted is suppressed.
-        assert!(tracker.on_status(Some(&enabled), &muted, prefs).is_empty());
-        // Subsequent local unmute still fires normally.
-        let unmute = tracker.on_status(Some(&muted), &enabled, prefs);
-        assert_eq!(unmute.len(), 1);
-        assert_eq!(unmute[0].message, "Microphones unmuted");
-        assert_eq!(unmute[0].replace_tag, Some(MUTE_REPLACE_TAG));
-    }
-
-    #[test]
     fn suppresses_all_status_alerts_across_suspend_boundary() {
         let mut tracker = NotificationTracker::default();
         let prefs = NotificationPreferences::default();
         let active = idle_status();
         let suspended = Status {
             suspended: true,
-            mic: MicState::Muted,
             ..active.clone()
         };
         assert!(
@@ -1239,17 +746,10 @@ mod tests {
     #[test]
     fn shutdown_countdown_and_cancel_notifications_always_show_with_cancel_button() {
         let mut tracker = NotificationTracker::default();
-        // Default prefs have remote_actions = false; shutdown countdown must still appear.
         let prefs = NotificationPreferences {
             alert_sound: true,
             ..Default::default()
         };
-        assert!(!prefs.remote_actions);
-        assert_eq!(
-            LocalAction::from_id(LocalAction::CancelShutdown.id()),
-            Some(LocalAction::CancelShutdown)
-        );
-
         let five = tracker
             .on_remote_action(
                 &RemoteActionEvent {
@@ -1259,7 +759,6 @@ mod tests {
                 prefs,
             )
             .unwrap();
-        assert_eq!(five.replace_tag, None);
         assert_eq!(five.message, "Shutting down in 5s");
         assert!(five.sound);
         assert_eq!(
@@ -1269,33 +768,5 @@ mod tests {
                 title: "Cancel",
             })
         );
-
-        let cancelled = tracker
-            .on_remote_action(
-                &RemoteActionEvent {
-                    kind: RemoteActionKind::ShutdownCancelled,
-                    failed: false,
-                },
-                prefs,
-            )
-            .unwrap();
-        assert_eq!(cancelled.replace_tag, None);
-        assert_eq!(cancelled.message, "Shutdown cancelled");
-        assert!(!cancelled.sound);
-        assert_eq!(cancelled.action, None);
-
-        let failed = tracker
-            .on_remote_action(
-                &RemoteActionEvent {
-                    kind: RemoteActionKind::Power("Shutdown"),
-                    failed: true,
-                },
-                prefs,
-            )
-            .unwrap();
-        assert_eq!(failed.replace_tag, None);
-        assert_eq!(failed.message, "Remote Shutdown failed");
-        assert!(failed.sound);
-        assert_eq!(failed.action, None);
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    super::mic_icon, LocalAction, LocalNotification, MAX_STACKED_NOTIFICATIONS,
+    super::app_icon, LocalAction, LocalNotification, MAX_STACKED_NOTIFICATIONS,
     NotificationCategory, NotificationStack,
 };
 use crate::{
@@ -424,7 +424,7 @@ impl Notifications {
     }
 
     pub fn show_local(&self, notification: &LocalNotification) -> Result<()> {
-        let icon = mic_icon::notification_png(&self.config, notification.icon).and_then(|path| {
+        let icon = app_icon::notification_png(&self.config, notification.icon).map(|path| {
             url::Url::from_file_path(&path).map_err(|()| {
                 anyhow::anyhow!("Invalid notification image path: {}", path.display())
             })
@@ -443,7 +443,7 @@ impl Notifications {
         body_el.SetInnerText(&HSTRING::from(&notification.message))?;
         binding.AppendChild(&body_el)?;
         match icon {
-            Ok(icon) => {
+            Some(Ok(icon)) => {
                 let image = xml.CreateElement(&HSTRING::from("image"))?;
                 image.SetAttribute(
                     &HSTRING::from("placement"),
@@ -452,10 +452,11 @@ impl Notifications {
                 image.SetAttribute(&HSTRING::from("src"), &HSTRING::from(icon.as_str()))?;
                 binding.AppendChild(&image)?;
             }
-            Err(error) => log(
+            Some(Err(error)) => log(
                 &self.config,
                 &format!("Notification icon failed: {error:#}"),
             ),
+            None => {}
         }
         let suppress = self.should_suppress_popup();
         let toast_node = xml.SelectSingleNode(&HSTRING::from("//toast"))?;
@@ -633,10 +634,6 @@ impl Notifications {
 
     pub fn open_taskbar_settings() -> Result<()> {
         open_settings_uri("ms-settings:taskbar")
-    }
-
-    pub fn open_sound_settings() -> Result<()> {
-        open_settings_uri("ms-settings:sound")
     }
 
     pub(crate) fn open_startup_settings() -> Result<()> {
@@ -954,7 +951,7 @@ mod tests {
     #[test]
     fn toast_args_roundtrip() {
         let local = ToastArgs::Local {
-            a: LocalAction::Unmute.id().to_owned(),
+            a: LocalAction::CancelShutdown.id().to_owned(),
         };
         let encoded = serde_json::to_string(&local).unwrap();
         assert_eq!(serde_json::from_str::<ToastArgs>(&encoded).unwrap(), local);

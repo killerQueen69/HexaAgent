@@ -74,6 +74,7 @@ pub fn open_notification_settings() -> Result<()> {
     open_settings("com.apple.preference.notifications")
 }
 
+#[allow(dead_code)]
 pub fn open_sound_settings() -> Result<()> {
     open_settings("com.apple.preference.sound?input")
 }

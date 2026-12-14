@@ -1268,12 +1268,20 @@ fn build_settings_tab(nodes: &mut Vec<UiNode>, cfg: &FlowConfig) {
 
     nodes.push(UiNode::ToggleGroup {
         title: String::new(),
-        items: vec![UiToggleItem {
-            id: "cfg_ignore_hidden".into(),
-            label: "Ignore hidden files (dotfiles)".into(),
-            subtitle: String::new(),
-            checked: cfg.ignore_hidden,
-        }],
+        items: vec![
+            UiToggleItem {
+                id: "cfg_ignore_hidden".into(),
+                label: "Ignore hidden files (dotfiles)".into(),
+                subtitle: String::new(),
+                checked: cfg.ignore_hidden,
+            },
+            UiToggleItem {
+                id: "cfg_mcp_enabled".into(),
+                label: "Enable MCP server (LLM rule authoring)".into(),
+                subtitle: "Allow LLMs to connect via hexa-flow --mcp".into(),
+                checked: cfg.mcp_enabled,
+            },
+        ],
     });
 }
 

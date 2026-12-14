@@ -1,4 +1,4 @@
-//! Home Assistant connection, shortcut, and door protection editor.
+//! Home Assistant connection and shortcut editor.
 use super::dialog_canvas::{
     BODY_PX, BadgeTone, ButtonKind, Canvas, CaretBlink, ControlState, MessageTone, SMALL_PX,
     TOGGLE_W, TextEdit, ThemeMode, column_at_px, fit_text_px, hit_test, logical_cursor,
@@ -44,7 +44,6 @@ const DOMAINS: &[(&str, &str)] = &[
 pub(super) enum Page {
     Connection,
     Shortcuts,
-    Protection,
 }
 
 impl Page {
@@ -52,7 +51,6 @@ impl Page {
         match self {
             Self::Connection => "Home Assistant connection",
             Self::Shortcuts => "Home Assistant shortcuts",
-            Self::Protection => "Door privacy",
         }
     }
 }
@@ -60,7 +58,6 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
     Shortcut,
-    Door,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +85,6 @@ enum Control {
     ChangeAction,
     ToggleNotify,
     Remove,
-    Door,
 }
 
 pub(super) enum Choice {
@@ -205,21 +201,8 @@ impl Dialog {
         focused: bool,
         direct_picker: Option<Option<usize>>,
     ) -> Self {
-        let picker = if page == Page::Protection {
-            Some(Picker::Door)
-        } else if direct_picker.is_some() {
-            Some(Picker::Shortcut)
-        } else {
-            None
-        };
-        let domain = if page == Page::Protection {
-            DOMAINS
-                .iter()
-                .position(|(_, name)| *name == "binary_sensor")
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let picker = direct_picker.map(|_| Picker::Shortcut);
+        let domain = 0;
         let picker_notify = direct_picker
             .flatten()
             .and_then(|index| bindings.get(index))
@@ -392,13 +375,7 @@ impl Dialog {
                 });
                 self.entities = entities;
                 self.tested = true;
-                if self.connection_saved() && matches!(self.page, Page::Protection) {
-                    self.search.clear();
-                    self.entity = None;
-                    self.offset = 0;
-                    self.sync_layout();
-                    self.message("Select a binary sensor to use for door protection.");
-                } else if self.connection_saved()
+                if self.connection_saved()
                     && let Some(edit_action) = self.direct_picker
                 {
                     let control = if let Some(index) = edit_action {
@@ -508,10 +485,7 @@ impl Dialog {
             }
             Control::Save => return Some(Choice::Save(self.settings.clone(), Page::Connection)),
             Control::Close => {
-                if self.picker.is_some()
-                    && self.page != Page::Protection
-                    && self.direct_picker.is_none()
-                {
+                if self.picker.is_some() && self.direct_picker.is_none() {
                     self.picker = None;
                     self.entity = None;
                     self.edit_action = None;
@@ -590,12 +564,6 @@ impl Dialog {
                     .map_or("this shortcut", |b| b.chord.as_str());
                 self.error(format!("Click Confirm remove again to delete '{chord}'."));
                 return None;
-            }
-            Control::Door => {
-                let mut settings = self.saved.clone();
-                settings.door = Some(self.entities.get(self.entity?)?.entity_id.clone());
-                settings.enabled = Some(true);
-                return Some(Choice::Save(settings, Page::Protection));
             }
         }
         None
@@ -902,15 +870,6 @@ impl Layout<'_> {
     fn height(&self) -> u32 {
         match (self.page, self.picker) {
             (Page::Connection, _) => CONNECTION_HEIGHT,
-            (Page::Protection, _) => {
-                let rows = self
-                    .entities
-                    .iter()
-                    .filter(|entry| entry.domain() == "binary_sensor")
-                    .count();
-                let padding = if rows > PAGE_SIZE { 256 } else { 220 };
-                padding + ROW_STEP * rows.clamp(1, PAGE_SIZE) as u32
-            }
             (Page::Shortcuts, Some(Picker::Shortcut)) => SHORTCUT_PICKER_HEIGHT,
             (Page::Shortcuts, None) if self.bindings.is_empty() => 274,
             _ => H,
@@ -933,9 +892,8 @@ impl Layout<'_> {
     }
 
     fn add_entity_picker(&self, add: &mut impl FnMut(Control, &str, [u32; 4], bool), domain: &str) {
-        let compact = self.picker == Some(Picker::Door);
         let search_y = 70;
-        let rows_y = if compact { 114 } else { 180 };
+        let rows_y = 180;
         add(
             Control::Field(Field::Search),
             "",
@@ -972,7 +930,7 @@ impl Layout<'_> {
             );
         }
         if results.len() > PAGE_SIZE {
-            let page_y = if compact { self.height() - 134 } else { 498 };
+            let page_y = 498;
             add(
                 Control::Previous,
                 "Previous",
@@ -1023,21 +981,6 @@ impl Layout<'_> {
                 }
                 if self.tested && !self.connection_saved() {
                     add(Control::Save, "Save connection", [181, 236, 151, 32], false);
-                }
-            }
-            Page::Protection => {
-                self.add_entity_picker(&mut add, "binary_sensor");
-                if self
-                    .entity
-                    .and_then(|index| self.entities.get(index))
-                    .is_some()
-                {
-                    add(
-                        Control::Door,
-                        "Use this door",
-                        [514, self.height() - 94, 176, 32],
-                        false,
-                    );
                 }
             }
             Page::Shortcuts => {
@@ -1247,42 +1190,6 @@ impl Layout<'_> {
                     false,
                     pal.muted,
                 );
-            }
-            Page::Protection => {
-                canvas.text_sized(
-                    20,
-                    46,
-                    "Choose a Home Assistant binary sensor.",
-                    BODY_PX,
-                    false,
-                    pal.muted,
-                );
-                if !entities_visible {
-                    let empty = if self.busy {
-                        "Loading binary sensors..."
-                    } else if !connected {
-                        "Connect Home Assistant in Settings > Connections to choose a sensor."
-                    } else {
-                        "No binary sensors match this search."
-                    };
-                    canvas.text_sized(20, 152, empty, BODY_PX, false, pal.muted);
-                }
-                let count = self.results_for("binary_sensor").len();
-                if count > PAGE_SIZE {
-                    let page_num = self.offset / PAGE_SIZE + 1;
-                    let total_pages = count.div_ceil(PAGE_SIZE);
-                    let label = format!("Page {page_num} / {total_pages}");
-                    let label_w = measure_text(&label, SMALL_PX, false);
-                    let page_y = logical_height - 128;
-                    canvas.text_sized(
-                        104 + 92u32.saturating_sub(label_w) / 2,
-                        page_y,
-                        &label,
-                        SMALL_PX,
-                        false,
-                        pal.muted,
-                    );
-                }
             }
             Page::Shortcuts => {
                 let description = if self.picker == Some(Picker::Shortcut) {
@@ -1555,7 +1462,7 @@ impl Layout<'_> {
                 }
                 control => {
                     let kind = match control {
-                        Control::Save | Control::Add | Control::Door => ButtonKind::Primary,
+                        Control::Save | Control::Add => ButtonKind::Primary,
                         Control::Test if !self.tested => ButtonKind::Primary,
                         Control::Remove => ButtonKind::Destructive,
                         _ => ButtonKind::Secondary,
@@ -1772,39 +1679,11 @@ mod tests {
         let settings = Settings {
             url: "http://homeassistant.local:8123".into(),
             token: "secret-token".into(),
-            enabled: Some(true),
             ..Settings::default()
         };
         let entities = sample_entities();
         let bindings = sample_bindings();
         let cases = [
-            (
-                "ha_door_picker",
-                Layout {
-                    settings: &settings,
-                    saved: &settings,
-                    entities: &entities,
-                    bindings: &[],
-                    shortcuts_available: true,
-                    busy: false,
-                    tested: true,
-                    page: Page::Protection,
-                    picker: Some(Picker::Door),
-                    domain: 1,
-                    offset: 0,
-                    entity: Some(4),
-                    binding: None,
-                    confirm_remove: None,
-                    picker_notify: false,
-                    show_token: false,
-                    search: "",
-                    focus: Control::Close,
-                    hovered: None,
-                    pressed: None,
-                    message: "Select a binary sensor to use for door protection.",
-                    message_tone: MessageTone::Muted,
-                },
-            ),
             (
                 "ha_shortcut_picker",
                 Layout {

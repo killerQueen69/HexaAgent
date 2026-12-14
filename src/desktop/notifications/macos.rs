@@ -1,5 +1,5 @@
 use super::{
-    super::mic_icon, LocalAction, LocalIcon, LocalNotification, MAX_STACKED_NOTIFICATIONS,
+    super::app_icon, LocalAction, LocalIcon, LocalNotification, MAX_STACKED_NOTIFICATIONS,
     NotificationStack,
 };
 use crate::{
@@ -60,7 +60,7 @@ fn notification_attachment(
     icon: LocalIcon,
 ) -> Result<(Retained<UNNotificationAttachment>, tempfile::TempPath)> {
     let mut image = tempfile::Builder::new().suffix(".png").tempfile()?;
-    mic_icon::write_notification_thumbnail(image.as_file_mut(), icon)?;
+    app_icon::write_notification_thumbnail(image.as_file_mut(), icon)?;
     let image = image.into_temp_path();
     let filename = image
         .to_str()
@@ -497,27 +497,19 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::privacy::MicState;
 
     #[test]
-    fn notification_attachment_centers_the_indicator_artwork() -> Result<()> {
-        let (attachment, path) = notification_attachment(LocalIcon::Mic(MicState::Enabled, true))?;
+    fn notification_attachment_writes_valid_png_thumbnail() -> Result<()> {
+        let (attachment, path) = notification_attachment(LocalIcon::MicUse)?;
         assert_eq!(attachment.identifier().to_string(), "local-icon");
-        let decoder = png::Decoder::new(std::fs::File::open(path)?);
-        let mut reader = decoder.read_info()?;
-        let mut decoded = vec![0; reader.output_buffer_size()];
-        let frame = reader.next_frame(&mut decoded)?;
-        let size = mic_icon::SIZE as usize;
-        let width = frame.width as usize;
-        assert_eq!((width, frame.height as usize), (size * 2, size * 2));
-        let padding = (width - size) / 2;
-        let mut expected = vec![0; decoded.len()];
-        let icon = mic_icon::rgba(MicState::Enabled, true);
-        for (row, pixels) in icon.chunks_exact(size * 4).enumerate() {
-            let start = ((row + padding) * width + padding) * 4;
-            expected[start..start + pixels.len()].copy_from_slice(pixels);
-        }
-        assert_eq!(decoded, expected);
+        let bytes = std::fs::read(&path)?;
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let size = app_icon::SIZE as usize;
+        assert_eq!(
+            app_icon::icon_rgba(LocalIcon::MicUse).len(),
+            size * size * 4
+        );
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 

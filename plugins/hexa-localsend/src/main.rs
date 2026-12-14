@@ -1,5 +1,5 @@
 //! Self-contained LocalSend v2.1 external sidecar plugin for HexaAgent.
-//! Runs on a single-thread Tokio runtime (`max_blocking_threads(2)`) for minimal idle RSS.
+//! Runs on a single-thread Tokio runtime (`max_blocking_threads(4)`) for minimal idle RSS.
 mod client;
 mod discovery;
 mod identity;
@@ -219,7 +219,7 @@ fn main() -> Result<()> {
     identity::ensure_crypto_provider();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(2)
+        .max_blocking_threads(4)
         .build()?;
     rt.block_on(async_main())
 }

@@ -1,6 +1,29 @@
-pub(super) use crate::home_assistant::FocusTarget as Target;
-use crate::{agent::DoorFocus, logging::log};
-use std::{collections::HashMap, path::PathBuf, sync::mpsc, thread};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::mpsc, thread};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Target {
+    App {
+        app: String,
+        name: String,
+    },
+    Window {
+        app: String,
+        name: String,
+        title: String,
+    },
+    Display {
+        id: String,
+        name: String,
+    },
+}
+
+pub enum DoorFocus {
+    Open { target: Target, restore: bool },
+    Closed,
+    Reset,
+}
 
 #[cfg_attr(target_os = "linux", path = "focus_target/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "focus_target/macos.rs")]
@@ -87,12 +110,12 @@ fn apply(
     Ok(())
 }
 
-pub(super) fn worker(path: PathBuf) -> impl FnMut(DoorFocus) {
+pub fn worker() -> impl FnMut(DoorFocus) {
     // Keep focus changes ordered without blocking the microphone worker.
     let (sender, receiver) = mpsc::channel();
-    if let Err(error) = thread::Builder::new().name("desktop-focus".into()).spawn({
-        let path = path.clone();
-        move || {
+    if let Err(error) = thread::Builder::new()
+        .name("desktop-focus".into())
+        .spawn(move || {
             let mut original = None;
             for event in receiver {
                 if let Err(error) = apply(
@@ -101,15 +124,12 @@ pub(super) fn worker(path: PathBuf) -> impl FnMut(DoorFocus) {
                     platform::foreground_app,
                     platform::activate,
                 ) {
-                    log(&path, &format!("Door desktop switch failed: {error:#}"));
+                    eprintln!("Door desktop switch failed: {error:#}");
                 }
             }
-        }
-    }) {
-        log(
-            &path,
-            &format!("Could not start desktop focus worker: {error}"),
-        );
+        })
+    {
+        eprintln!("Could not start desktop focus worker: {error}");
     }
     move |event| {
         let _ = sender.send(event);

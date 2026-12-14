@@ -133,7 +133,6 @@ impl EntityCategory {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Entity {
-    Microphone,
     MicrophoneUse,
     CameraUse,
     SpeakerMute,
@@ -162,8 +161,7 @@ pub enum Entity {
 }
 
 impl Entity {
-    pub const ALL: [Self; 25] = [
-        Self::Microphone,
+    pub const ALL: [Self; 24] = [
         Self::MicrophoneUse,
         Self::CameraUse,
         Self::SpeakerMute,
@@ -218,8 +216,7 @@ impl Entity {
             | Self::DiskUsage
             | Self::ActiveWindowTitle
             | Self::Network => Some(EntityCategory::Diagnostic),
-            Self::Microphone
-            | Self::MicrophoneUse
+            Self::MicrophoneUse
             | Self::CameraUse
             | Self::SpeakerMute
             | Self::SpeakerVolume
@@ -259,19 +256,18 @@ impl ExposurePreset {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Minimal => "Microphone switch only. Quiet and private.",
-            Self::Recommended => "Mic, speaker, playback, battery, lock & idle, notifications.",
+            Self::Minimal => "Mic & camera use sensors only. Quiet and private.",
+            Self::Recommended => "Speaker, playback, battery, lock & idle, notifications.",
             Self::Everything => "All controls, sensors, and diagnostic system readings.",
         }
     }
 
     pub const fn includes(self, entity: Entity) -> bool {
         match self {
-            Self::Minimal => matches!(entity, Entity::Microphone),
+            Self::Minimal => matches!(entity, Entity::MicrophoneUse | Entity::CameraUse),
             Self::Recommended => matches!(
                 entity,
-                Entity::Microphone
-                    | Entity::SpeakerMute
+                Entity::SpeakerMute
                     | Entity::SpeakerVolume
                     | Entity::PlayPause
                     | Entity::PreviousTrack
@@ -298,7 +294,6 @@ pub struct Config {
     pub node: String,
     pub tls: bool,
     pub tls_ca_file: Option<PathBuf>,
-    pub door_protection: bool,
     pub remote_lock: Option<bool>,
     pub remote_shutdown: Option<bool>,
     pub remote_sleep: Option<bool>,
@@ -341,7 +336,6 @@ impl Default for Config {
             .into(),
             tls: false,
             tls_ca_file: None,
-            door_protection: false,
             remote_lock: None,
             remote_shutdown: None,
             remote_sleep: None,
@@ -382,9 +376,10 @@ impl Config {
                 let mut doc: toml::Table =
                     toml::from_str(&s).map_err(|_| anyhow::anyhow!("Invalid config.toml"))?;
                 let has_port = doc.contains_key("port");
-                // Existing installations relied on privacy synchronization.
-                doc.entry("door_protection")
-                    .or_insert(toml::Value::Boolean(true));
+                if let Some(entities) = doc.get_mut("entities").and_then(toml::Value::as_table_mut)
+                {
+                    entities.remove("microphone");
+                }
                 let camera_discovery = take_legacy_camera_discovery(&mut doc);
                 let mut config: Self = doc
                     .try_into()
@@ -396,7 +391,6 @@ impl Config {
                 config
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
-                door_protection: path.with_file_name("state.json").try_exists()?,
                 expose_mic: false,
                 expose_speaker: false,
                 expose_media: false,
@@ -512,7 +506,6 @@ impl Config {
             return false;
         }
         self.entities.get(&entity).copied().unwrap_or(match entity {
-            Entity::Microphone => self.expose_mic,
             Entity::MicrophoneUse
             | Entity::CameraUse
             | Entity::MediaPlayer
@@ -759,10 +752,6 @@ impl Config {
         }
         doc.insert("port".into(), toml::Value::Integer(self.port.into()));
         doc.insert("tls".into(), toml::Value::Boolean(self.tls));
-        doc.insert(
-            "door_protection".into(),
-            toml::Value::Boolean(self.door_protection),
-        );
         for (key, value) in [
             ("remote_lock", self.remote_lock),
             ("remote_shutdown", self.remote_shutdown),
@@ -897,7 +886,6 @@ fn take_legacy_camera_discovery(doc: &mut toml::Table) -> bool {
 
 fn entity_key(entity: Entity) -> &'static str {
     match entity {
-        Entity::Microphone => "microphone",
         Entity::MicrophoneUse => "microphone_use",
         Entity::CameraUse => "camera_use",
         Entity::SpeakerMute => "speaker_mute",
@@ -1113,22 +1101,15 @@ mod tests {
         let result = (|| -> Result<()> {
             let fresh = Config::load(&path)?;
             assert!(fresh.host.is_empty() && !fresh.tls && fresh.port == 1883);
-            assert!(!fresh.door_protection);
             assert!(!fresh.expose_mic && !fresh.expose_speaker && !fresh.expose_media);
             assert!(!fresh.playback_enabled());
             assert_eq!((fresh.remote_lock, fresh.remote_shutdown), (None, None));
-            let state = dir.join("state.json");
-            fs::write(&state, "{}")?;
-            assert!(Config::load(&path)?.door_protection);
-            fs::remove_file(state)?;
-            fs::write(&path, "node = 'pc'\ndoor_protection = false\n")?;
+            fs::write(&path, "node = 'pc'\n")?;
             let installer_stub = Config::load(&path)?;
             assert!(!installer_stub.tls && installer_stub.port == 1883);
-            assert!(!installer_stub.door_protection);
             fs::write(&path, "host = 'broker.local'\n")?;
             let legacy = Config::load(&path)?;
             assert!(!legacy.tls && legacy.port == 1883);
-            assert!(legacy.door_protection);
             assert!(legacy.expose_mic && legacy.expose_speaker && legacy.expose_media);
             assert!(legacy.playback_enabled());
             assert!(!legacy.exposes(Entity::MicrophoneUse));
@@ -1170,7 +1151,6 @@ mod tests {
             let disk_table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
             assert_eq!(disk_table["password"].as_str(), Some(""));
             assert!(cfg == Config::load(&path)?);
-            cfg.door_protection = false;
             cfg.remote_lock = Some(true);
             cfg.remote_shutdown = Some(false);
             cfg.remote_wake = Some(true);
@@ -1255,7 +1235,7 @@ mod tests {
             Entity::Network.ha_category(),
             Some(EntityCategory::Diagnostic)
         );
-        assert_eq!(Entity::Microphone.ha_category(), None);
+        assert_eq!(Entity::MicrophoneUse.ha_category(), None);
 
         let mut cfg = Config::default();
         for preset in ExposurePreset::ALL {
@@ -1263,12 +1243,11 @@ mod tests {
             assert_eq!(cfg.matching_preset(), Some(preset));
         }
         cfg.apply_preset(ExposurePreset::Minimal);
-        assert!(cfg.exposes(Entity::Microphone));
+        assert!(cfg.exposes(Entity::MicrophoneUse));
         assert!(!cfg.exposes(Entity::CpuUsage));
         assert!(!cfg.exposes(Entity::SpeakerVolume));
 
         cfg.apply_preset(ExposurePreset::Recommended);
-        assert!(cfg.exposes(Entity::Microphone));
         assert!(cfg.exposes(Entity::Battery));
         assert!(cfg.exposes(Entity::Session));
         assert!(cfg.exposes(Entity::Notifications));

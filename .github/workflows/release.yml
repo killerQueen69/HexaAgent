@@ -60,6 +60,11 @@ jobs:
             "hexa-flow-$version-macos-intel"
             "hexa-flow-$version-linux-x64"
             "hexa-flow-$version-linux-arm64"
+            "hexa-mic-privacy-$version-windows-x64.exe"
+            "hexa-mic-privacy-$version-macos-apple-silicon"
+            "hexa-mic-privacy-$version-macos-intel"
+            "hexa-mic-privacy-$version-linux-x64"
+            "hexa-mic-privacy-$version-linux-arm64"
           )
           cd release-assets
           for file in "${files[@]}" "${plugin_files[@]}"; do test -s "$file"; done
@@ -72,7 +77,7 @@ jobs:
 
           version, repo, tag = sys.argv[1:4]
           plugins = []
-          for pkg in ["hexa-localsend", "hexa-flow"]:
+          for pkg in ["hexa-localsend", "hexa-flow", "hexa-mic-privacy"]:
               manifest = tomllib.loads(Path(f"../plugins/{pkg}/plugin.toml").read_text())
               targets = {}
               for platform, ext in [

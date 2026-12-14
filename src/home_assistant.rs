@@ -33,35 +33,11 @@ const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const MAX_WS_MESSAGE: usize = 256 * 1024;
 const MAX_REGISTRY_WS_MESSAGE: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum FocusTarget {
-    App {
-        app: String,
-        name: String,
-    },
-    Window {
-        app: String,
-        name: String,
-        title: String,
-    },
-    Display {
-        id: String,
-        name: String,
-    },
-}
-
 #[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub url: String,
     pub token: String,
-    pub door: Option<String>,
-    pub enabled: Option<bool>,
-    pub allow_mic_override: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focus_on_open: Option<FocusTarget>,
-    pub restore_focus_on_close: bool,
     #[serde(skip)]
     pub token_locked: bool,
 }
@@ -548,25 +524,6 @@ pub fn entities(settings: &Settings) -> Result<Vec<Entity>> {
     serde_json::from_value(get_json(settings, "states")?).context("Invalid Home Assistant entities")
 }
 
-fn door_entity(settings: &Settings) -> Result<&str> {
-    let door = settings
-        .door
-        .as_deref()
-        .context("Door sensor is not configured")?;
-    ensure!(
-        validate_entity_id(door)? == "binary_sensor",
-        "Choose a binary sensor for the door"
-    );
-    Ok(door)
-}
-
-pub fn probe_door(settings: &Settings) -> Result<DoorState> {
-    let door = door_entity(settings)?;
-    let entity: Entity = serde_json::from_value(get_json(settings, &format!("states/{door}"))?)
-        .context("Invalid Home Assistant door sensor")?;
-    Ok(door_state(Some(&entity.state)))
-}
-
 pub fn execute(settings: &Settings, entity_id: &str, action: Action) -> Result<Option<String>> {
     let domain = validate_entity_id(entity_id)?;
     ensure!(
@@ -617,14 +574,6 @@ pub fn execute(settings: &Settings, entity_id: &str, action: Action) -> Result<O
     Ok(None)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DoorState {
-    Unknown,
-    Offline,
-    Open,
-    Closed,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HaStatus {
     #[default]
@@ -636,24 +585,16 @@ pub enum HaStatus {
 }
 
 enum RestProbe {
-    Connected(DoorState),
+    Connected,
     AuthFailed,
     Offline,
 }
 
-fn probe_rest_status(settings: &Settings, monitor_door: bool) -> RestProbe {
-    let path = if monitor_door {
-        let Ok(door) = door_entity(settings) else {
-            return RestProbe::Offline;
-        };
-        format!("states/{door}")
-    } else {
-        String::new()
-    };
+fn probe_rest_status(settings: &Settings) -> RestProbe {
     let Ok(agent) = client() else {
         return RestProbe::Offline;
     };
-    let Ok(url) = api_url(settings, &path) else {
+    let Ok(url) = api_url(settings, "") else {
         return RestProbe::Offline;
     };
     match agent
@@ -661,81 +602,61 @@ fn probe_rest_status(settings: &Settings, monitor_door: bool) -> RestProbe {
         .set("Authorization", &format!("Bearer {}", settings.token))
         .call()
     {
-        Ok(response) if (200..300).contains(&response.status()) => {
-            if monitor_door {
-                let Ok(entity) =
-                    response_json(response).and_then(|v| Ok(serde_json::from_value::<Entity>(v)?))
-                else {
-                    return RestProbe::Offline;
-                };
-                RestProbe::Connected(door_state(Some(&entity.state)))
-            } else {
-                RestProbe::Connected(DoorState::Unknown)
-            }
-        }
+        Ok(response) if (200..300).contains(&response.status()) => RestProbe::Connected,
         Ok(response) if matches!(response.status(), 401 | 403) => RestProbe::AuthFailed,
         Err(ureq::Error::Status(401 | 403, _)) => RestProbe::AuthFailed,
         _ => RestProbe::Offline,
     }
 }
 
-pub struct DoorWatch {
+pub struct HaWatch {
     cancel: Arc<AtomicBool>,
     worker: thread::Thread,
 }
 
-impl DoorWatch {
-    pub fn start(
-        settings: Settings,
-        monitor_door: bool,
-        mut report: impl FnMut(DoorState, HaStatus) + Send + 'static,
-    ) -> Self {
+impl HaWatch {
+    pub fn start(settings: Settings, mut report: impl FnMut(HaStatus) + Send + 'static) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let worker = thread::spawn(move || {
             let mut previous = None;
-            let mut emit = |state, status| {
-                let current = (state, status);
-                if !stop.load(Ordering::Acquire) && previous != Some(current) {
-                    previous = Some(current);
-                    report(state, status);
+            let mut emit = |status| {
+                if !stop.load(Ordering::Acquire) && previous != Some(status) {
+                    previous = Some(status);
+                    report(status);
                 }
             };
             while !stop.load(Ordering::Acquire) {
                 let mut status = HaStatus::Connecting;
-                if let Err(error) =
-                    watch_once(&settings, monitor_door, &stop, &mut |state, next| {
-                        status = next;
-                        emit(state, next);
-                    })
-                {
+                if let Err(error) = watch_once(&settings, &stop, &mut |next| {
+                    status = next;
+                    emit(next);
+                }) {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
                     if status == HaStatus::AuthenticationFailed {
-                        emit(DoorState::Unknown, HaStatus::AuthenticationFailed);
+                        emit(HaStatus::AuthenticationFailed);
                         thread::park_timeout(Duration::from_secs(5));
                         continue;
                     }
-                    match probe_rest_status(&settings, monitor_door) {
-                        RestProbe::Connected(door_state) => {
-                            emit(door_state, HaStatus::Connected);
+                    match probe_rest_status(&settings) {
+                        RestProbe::Connected => {
+                            emit(HaStatus::Connected);
                             let retry_ws_at = Instant::now() + Duration::from_secs(30);
                             while !stop.load(Ordering::Acquire) && Instant::now() < retry_ws_at {
                                 thread::park_timeout(Duration::from_secs(5));
                                 if stop.load(Ordering::Acquire) {
                                     break;
                                 }
-                                match probe_rest_status(&settings, monitor_door) {
-                                    RestProbe::Connected(door_state) => {
-                                        emit(door_state, HaStatus::Connected);
-                                    }
+                                match probe_rest_status(&settings) {
+                                    RestProbe::Connected => emit(HaStatus::Connected),
                                     RestProbe::AuthFailed => {
-                                        emit(DoorState::Unknown, HaStatus::AuthenticationFailed);
+                                        emit(HaStatus::AuthenticationFailed);
                                         break;
                                     }
                                     RestProbe::Offline => {
-                                        emit(DoorState::Offline, HaStatus::Offline);
+                                        emit(HaStatus::Offline);
                                         break;
                                     }
                                 }
@@ -743,25 +664,19 @@ impl DoorWatch {
                             continue;
                         }
                         RestProbe::AuthFailed => {
-                            emit(DoorState::Unknown, HaStatus::AuthenticationFailed);
+                            emit(HaStatus::AuthenticationFailed);
                             thread::park_timeout(Duration::from_secs(5));
                             continue;
                         }
                         RestProbe::Offline => {
-                            let (state, next_status) =
-                                if error.downcast_ref::<DoorOffline>().is_some() {
-                                    (DoorState::Offline, HaStatus::Offline)
-                                } else {
-                                    (
-                                        DoorState::Unknown,
-                                        if status == HaStatus::Connecting {
-                                            HaStatus::Offline
-                                        } else {
-                                            status
-                                        },
-                                    )
-                                };
-                            emit(state, next_status);
+                            let next_status = if error.downcast_ref::<HaOffline>().is_some()
+                                || status == HaStatus::Connecting
+                            {
+                                HaStatus::Offline
+                            } else {
+                                status
+                            };
+                            emit(next_status);
                         }
                     }
                 }
@@ -777,7 +692,7 @@ impl DoorWatch {
     }
 }
 
-impl Drop for DoorWatch {
+impl Drop for HaWatch {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.worker.unpark();
@@ -787,15 +702,15 @@ impl Drop for DoorWatch {
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 #[derive(Debug)]
-struct DoorOffline;
+struct HaOffline;
 
-impl std::fmt::Display for DoorOffline {
+impl std::fmt::Display for HaOffline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Home Assistant is unreachable")
     }
 }
 
-impl std::error::Error for DoorOffline {}
+impl std::error::Error for HaOffline {}
 
 fn ws_error(error: tungstenite::Error) -> anyhow::Error {
     use tungstenite::Error;
@@ -804,9 +719,9 @@ fn ws_error(error: tungstenite::Error) -> anyhow::Error {
         | Error::ConnectionClosed
         | Error::AlreadyClosed
         | Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake) => {
-            anyhow!(DoorOffline)
+            anyhow!(HaOffline)
         }
-        Error::Http(response) if response.status().is_server_error() => anyhow!(DoorOffline),
+        Error::Http(response) if response.status().is_server_error() => anyhow!(HaOffline),
         _ => anyhow!("Home Assistant WebSocket exchange failed"),
     }
 }
@@ -868,7 +783,7 @@ fn connect_ws_with_limit(
     url.set_path(&format!("{prefix}/api/websocket"));
     let connect_deadline = Instant::now() + REST_TIMEOUT;
     let mut tcp = None;
-    for address in interleave_addrs(url.socket_addrs(|| None).context(DoorOffline)?) {
+    for address in interleave_addrs(url.socket_addrs(|| None).context(HaOffline)?) {
         let remaining = connect_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || stop.load(Ordering::Acquire) {
             break;
@@ -878,7 +793,7 @@ fn connect_ws_with_limit(
             break;
         }
     }
-    let tcp = tcp.context(DoorOffline)?;
+    let tcp = tcp.context(HaOffline)?;
     tcp.set_read_timeout(Some(REST_TIMEOUT))?;
     tcp.set_write_timeout(Some(REST_TIMEOUT))?;
     let mut request = url.as_str().into_client_request()?;
@@ -910,7 +825,7 @@ fn connect_ws_with_limit(
     let (socket, _) = client_tls_with_config(request, tcp, Some(config), connector).map_err(
         |error| match error {
             tungstenite::HandshakeError::Failure(error) => ws_error(error),
-            tungstenite::HandshakeError::Interrupted(_) => anyhow!(DoorOffline),
+            tungstenite::HandshakeError::Interrupted(_) => anyhow!(HaOffline),
         },
     )?;
     set_socket_timeouts(&socket, IO_TIMEOUT, IO_TIMEOUT)?;
@@ -925,32 +840,23 @@ fn ws_send(socket: &mut Socket, value: serde_json::Value) -> Result<()> {
 
 fn watch_once(
     settings: &Settings,
-    monitor_door: bool,
     stop: &AtomicBool,
-    report: &mut impl FnMut(DoorState, HaStatus),
+    report: &mut impl FnMut(HaStatus),
 ) -> Result<()> {
-    let door = monitor_door.then(|| door_entity(settings)).transpose()?;
     let mut socket = connect_ws(settings, stop)?;
     set_socket_timeouts(&socket, WS_POLL_TIMEOUT, IO_TIMEOUT)?;
-    let mut states = std::collections::HashMap::<String, String>::new();
     let mut last_activity = Instant::now();
     let initial_deadline = Instant::now() + REST_TIMEOUT;
     let mut next_ping_id = 2u64;
     let mut ping_sent_at: Option<Instant> = None;
     let mut authentication_sent = false;
-    let mut subscription_requested = false;
-    let mut subscribed = false;
     let mut initialized = false;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
         if !initialized && Instant::now() >= initial_deadline {
-            ensure!(
-                !subscription_requested,
-                "Home Assistant did not send initial entity state"
-            );
-            bail!(DoorOffline);
+            bail!(HaOffline);
         }
         let msg = match socket.read() {
             Ok(msg) => msg,
@@ -964,10 +870,10 @@ fn watch_once(
                     return Ok(());
                 }
                 if !initialized {
-                    ensure!(Instant::now() < initial_deadline, DoorOffline);
+                    ensure!(Instant::now() < initial_deadline, HaOffline);
                     continue;
                 }
-                ensure!(last_activity.elapsed() < WS_LIVENESS_TIMEOUT, DoorOffline);
+                ensure!(last_activity.elapsed() < WS_LIVENESS_TIMEOUT, HaOffline);
                 if last_activity.elapsed() >= WS_PING_INTERVAL && ping_sent_at.is_none() {
                     ws_send(
                         &mut socket,
@@ -989,7 +895,7 @@ fn watch_once(
                 continue;
             }
             Message::Pong(_) => continue,
-            Message::Close(_) => bail!(DoorOffline),
+            Message::Close(_) => bail!(HaOffline),
             _ => continue,
         };
         let value: serde_json::Value =
@@ -1002,72 +908,16 @@ fn watch_once(
                 )?;
                 authentication_sent = true;
             }
-            "auth_ok" if authentication_sent && !subscription_requested && !initialized => {
-                if let Some(door) = door {
-                    ws_send(
-                        &mut socket,
-                        serde_json::json!({"id":1, "type":"subscribe_entities", "entity_ids":[door]}),
-                    )?;
-                    subscription_requested = true;
-                } else {
-                    report(DoorState::Unknown, HaStatus::Connected);
-                    initialized = true;
-                }
+            "auth_ok" if authentication_sent && !initialized => {
+                report(HaStatus::Connected);
+                initialized = true;
             }
             "auth_invalid" => {
-                report(DoorState::Unknown, HaStatus::AuthenticationFailed);
+                report(HaStatus::AuthenticationFailed);
                 bail!("Home Assistant authentication failed");
-            }
-            "result" if subscription_requested && value["id"] == 1 && !subscribed => {
-                ensure!(
-                    value["success"] == true,
-                    "Home Assistant entity subscription failed"
-                );
-                subscribed = true;
-            }
-            "event" if subscribed && value["id"] == 1 => {
-                apply_entity_event(&mut states, &value["event"]);
-                initialized = true;
-                let state = door.and_then(|id| states.get(id)).map(String::as_str);
-                report(door_state(state), HaStatus::Connected);
             }
             _ => {}
         }
-    }
-}
-
-fn apply_entity_event(
-    states: &mut std::collections::HashMap<String, String>,
-    event: &serde_json::Value,
-) {
-    if let Some(added) = event["a"].as_object() {
-        for (id, state) in added {
-            if let Some(state) = state["s"].as_str() {
-                states.insert(id.clone(), state.into());
-            }
-        }
-    }
-    if let Some(changed) = event["c"].as_object() {
-        for (id, diff) in changed {
-            if let Some(state) = diff["+"]["s"].as_str() {
-                states.insert(id.clone(), state.into());
-            }
-        }
-    }
-    if let Some(removed) = event["r"].as_array() {
-        for id in removed {
-            if let Some(id) = id.as_str() {
-                states.remove(id);
-            }
-        }
-    }
-}
-
-fn door_state(state: Option<&str>) -> DoorState {
-    match state {
-        Some("off" | "closed") => DoorState::Closed,
-        Some("on" | "open") => DoorState::Open,
-        _ => DoorState::Unknown,
     }
 }
 
@@ -1275,13 +1125,6 @@ pub(crate) fn purge_mqtt_registry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn door_state_fails_closed_without_a_readable_sensor() {
-        assert_eq!(door_state(None), DoorState::Unknown);
-        assert_eq!(door_state(Some("unavailable")), DoorState::Unknown);
-        assert_eq!(door_state(Some("on")), DoorState::Open);
-        assert_eq!(door_state(Some("off")), DoorState::Closed);
-    }
 
     #[test]
     fn url_rejects_credentials_and_query() {
@@ -1383,7 +1226,6 @@ mod tests {
         let settings = Settings {
             url: addr.to_string(),
             token: "test-token".into(),
-            enabled: Some(false),
             ..Settings::default()
         };
         let result = entities(&settings)?;
@@ -1435,26 +1277,19 @@ mod tests {
             Ok(())
         });
         let (tx, rx) = mpsc::channel();
-        let watch = DoorWatch::start(
+        let watch = HaWatch::start(
             Settings {
                 url,
                 token: "fixture-token".into(),
                 ..Settings::default()
             },
-            false,
-            move |state, status| {
-                let _ = tx.send((state, status));
+            move |status| {
+                let _ = tx.send(status);
             },
         );
-        assert_eq!(
-            rx.recv_timeout(IO_TIMEOUT)?,
-            (DoorState::Unknown, HaStatus::Connected)
-        );
+        assert_eq!(rx.recv_timeout(IO_TIMEOUT)?, HaStatus::Connected);
         disconnect.send(())?;
-        assert_eq!(
-            rx.recv_timeout(IO_TIMEOUT)?,
-            (DoorState::Offline, HaStatus::Offline)
-        );
+        assert_eq!(rx.recv_timeout(IO_TIMEOUT)?, HaStatus::Offline);
         drop(watch);
         mock.join().expect("Home Assistant fixture panicked")?;
         Ok(())
@@ -1501,18 +1336,17 @@ mod tests {
         let settings = Settings {
             url: format!("http://127.0.0.1:{port}"),
             token: "test-token-abc".into(),
-            door: None,
             ..Settings::default()
         };
-        let (tx, rx) = mpsc::channel::<(DoorState, HaStatus)>();
+        let (tx, rx) = mpsc::channel::<HaStatus>();
         let stop = AtomicBool::new(false);
-        let result = watch_once(&settings, false, &stop, &mut |state, status| {
-            let _ = tx.send((state, status));
+        let result = watch_once(&settings, &stop, &mut |status| {
+            let _ = tx.send(status);
             if stop_on_first {
                 stop.store(true, Ordering::Release);
             }
         });
-        let (_, status) = rx.recv_timeout(Duration::from_secs(3))?;
+        let status = rx.recv_timeout(Duration::from_secs(3))?;
         mock.join().expect("HA mock server panicked")?;
         Ok((status, result))
     }
@@ -1527,7 +1361,7 @@ mod tests {
         assert_eq!(status, HaStatus::Connected);
         match result {
             Ok(()) => {}
-            Err(ref e) if e.downcast_ref::<DoorOffline>().is_some() => {}
+            Err(ref e) if e.downcast_ref::<HaOffline>().is_some() => {}
             Err(e) => return Err(e),
         }
         Ok(())
@@ -1541,75 +1375,6 @@ mod tests {
             false,
         )?;
         assert_eq!(status, HaStatus::AuthenticationFailed);
-        Ok(())
-    }
-
-    #[test]
-    fn door_watch_distinguishes_unavailable_sensor_from_disconnected_server() -> Result<()> {
-        use serde_json::json;
-        use std::{net::TcpListener, sync::mpsc};
-
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let mock = thread::spawn(move || -> Result<()> {
-            let (stream, _) = listener.accept()?;
-            stream.set_read_timeout(Some(IO_TIMEOUT))?;
-            let mut socket = tungstenite::accept(stream)?;
-            socket.send(Message::Text(
-                json!({"type":"auth_required"}).to_string().into(),
-            ))?;
-            let request: serde_json::Value = serde_json::from_str(socket.read()?.to_text()?)?;
-            assert_eq!(
-                request,
-                json!({"type":"auth", "access_token":"fixture-token"})
-            );
-            socket.send(Message::Text(json!({"type":"auth_ok"}).to_string().into()))?;
-            let request: serde_json::Value = serde_json::from_str(socket.read()?.to_text()?)?;
-            assert_eq!(
-                request,
-                json!({
-                    "id":1, "type":"subscribe_entities",
-                    "entity_ids":["binary_sensor.door"]
-                })
-            );
-            for message in [
-                json!({"id":1, "type":"result", "success":true}),
-                json!({"id":7, "type":"event", "event":{"a":{"input_boolean.protection":{"s":"off"}}}}),
-                json!({"id":1, "type":"event", "event":{"a":{
-                    "binary_sensor.door":{"s":"on"}
-                }}}),
-                json!({"id":1, "type":"event", "event":{"c":{"binary_sensor.door":{"+":{"s":"off"}}}}}),
-                json!({"id":1, "type":"event", "event":{"r":["binary_sensor.door"]}}),
-            ] {
-                socket.send(Message::Text(message.to_string().into()))?;
-            }
-            socket.close(None)?;
-            Ok(())
-        });
-        let (tx, rx) = mpsc::channel();
-        let watch = DoorWatch::start(
-            Settings {
-                url,
-                token: "fixture-token".into(),
-                door: Some("binary_sensor.door".into()),
-                ..Settings::default()
-            },
-            true,
-            move |state, status| {
-                assert_eq!(status == HaStatus::Offline, state == DoorState::Offline);
-                let _ = tx.send(state);
-            },
-        );
-        for expected in [
-            DoorState::Open,
-            DoorState::Closed,
-            DoorState::Unknown,
-            DoorState::Offline,
-        ] {
-            assert_eq!(rx.recv_timeout(IO_TIMEOUT)?, expected);
-        }
-        drop(watch);
-        mock.join().expect("Home Assistant fixture panicked")?;
         Ok(())
     }
 
@@ -1737,21 +1502,17 @@ mod tests {
         });
 
         let (tx, rx) = mpsc::channel();
-        let watch = DoorWatch::start(
+        let watch = HaWatch::start(
             Settings {
                 url,
                 token: "fixture-token".into(),
                 ..Settings::default()
             },
-            false,
-            move |state, status| {
-                let _ = tx.send((state, status));
+            move |status| {
+                let _ = tx.send(status);
             },
         );
-        assert_eq!(
-            rx.recv_timeout(IO_TIMEOUT)?,
-            (DoorState::Unknown, HaStatus::Connected)
-        );
+        assert_eq!(rx.recv_timeout(IO_TIMEOUT)?, HaStatus::Connected);
         done_rx.recv_timeout(IO_TIMEOUT)?;
         drop(watch);
         mock.join().expect("Home Assistant REST fallback mock")?;

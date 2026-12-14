@@ -90,6 +90,8 @@ pub(super) enum Target {
 pub(super) struct OpenSelect {
     pub(super) id: String,
     pub(super) anchor: [u32; 4],
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,17 +237,35 @@ impl PluginPageState {
             MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
             _ => 0.0,
         };
-        if dy == 0.0 || self.max_scroll == 0 {
+        if dy == 0.0 {
+            return false;
+        }
+        if let Some(sel) = self.open_select.as_mut() {
+            if sel.max_scroll == 0 || dy.abs() < 4.0 {
+                return false;
+            }
+            let step = (dy.abs() / 24.0).round().max(1.0) as usize;
+            let next = if dy < 0.0 {
+                sel.scroll.saturating_add(step).min(sel.max_scroll)
+            } else {
+                sel.scroll.saturating_sub(step)
+            };
+            if next != sel.scroll {
+                sel.scroll = next;
+                return true;
+            }
+            return false;
+        }
+        if self.max_scroll == 0 {
             return false;
         }
         // Ignore tiny trackpad jitter (e.g. macOS two-finger right-click lift) while a popup is open.
-        if (self.open_context_menu.is_some() || self.open_select.is_some()) && dy.abs() < 12.0 {
+        if self.open_context_menu.is_some() && dy.abs() < 12.0 {
             return false;
         }
         let next = (self.scroll as f32 - dy).clamp(0.0, self.max_scroll as f32) as u32;
         if next != self.scroll {
             self.scroll = next;
-            self.open_select = None;
             self.open_context_menu = None;
             self.context_menu_bounds = None;
             true
@@ -322,7 +342,12 @@ impl PluginPageState {
                 if self.open_select.as_ref().is_some_and(|s| s.id == id) {
                     self.open_select = None;
                 } else {
-                    self.open_select = Some(OpenSelect { id, anchor });
+                    self.open_select = Some(OpenSelect {
+                        id,
+                        anchor,
+                        scroll: 0,
+                        max_scroll: 0,
+                    });
                 }
                 None
             }
@@ -1397,11 +1422,10 @@ fn paint_node(
             };
             let field_bounds = [x, field_y, w, INPUT_H];
             let is_open = state.open_select.as_ref().is_some_and(|s| s.id == *id);
-            if is_open {
-                state.open_select = Some(OpenSelect {
-                    id: id.clone(),
-                    anchor: field_bounds,
-                });
+            if let Some(open) = state.open_select.as_mut()
+                && open.id == *id
+            {
+                open.anchor = field_bounds;
             }
             let target = Target::SelectToggle {
                 id: id.clone(),
@@ -2464,6 +2488,12 @@ fn paint_select_overlay(
         / OPT_H)
         .max(1) as usize;
     let visible = options.len().min(max_fit.min(10));
+    let max_scroll = options.len().saturating_sub(visible);
+    let scroll = open.scroll.min(max_scroll);
+    if let Some(sel) = state.open_select.as_mut() {
+        sel.scroll = scroll;
+        sel.max_scroll = max_scroll;
+    }
     let pop_h = visible as u32 * OPT_H + PAD * 2;
     let pop_w = aw.max(140);
     let pop_x = ax.min(RIGHT.saturating_sub(pop_w));
@@ -2485,9 +2515,10 @@ fn paint_select_overlay(
         pal.surface,
     );
 
-    for (idx, opt) in options.iter().take(visible).enumerate() {
+    let scrollbar_w = if max_scroll > 0 { 10 } else { 0 };
+    for (idx, opt) in options.iter().skip(scroll).take(visible).enumerate() {
         let oy = pop_y + PAD + idx as u32 * OPT_H;
-        let row_bounds = [pop_x + 4, oy, pop_w.saturating_sub(8), OPT_H];
+        let row_bounds = [pop_x + 4, oy, pop_w.saturating_sub(8 + scrollbar_w), OPT_H];
         let target = Target::SelectOption {
             id: open.id.clone(),
             value: opt.id.clone(),
@@ -2514,7 +2545,7 @@ fn paint_select_overlay(
             );
         }
         let text_x = pop_x + 12;
-        let max_w = pop_w.saturating_sub(if is_selected { 36 } else { 24 });
+        let max_w = pop_w.saturating_sub(if is_selected { 36 } else { 24 } + scrollbar_w);
         p.text_sized(
             text_x,
             oy + 7,
@@ -2525,13 +2556,25 @@ fn paint_select_overlay(
         );
         if is_selected {
             p.circle(
-                (pop_x + pop_w - 14) as f32,
+                (pop_x + pop_w - 14 - scrollbar_w) as f32,
                 (oy + OPT_H / 2) as f32,
                 3.0,
                 pal.focus,
             );
         }
         state.hit_targets.push((row_bounds, target));
+    }
+    if max_scroll > 0 {
+        let track_x = pop_x + pop_w - 8;
+        let track_y = pop_y + PAD + 2;
+        let track_h = pop_h.saturating_sub(PAD * 2 + 4);
+        let thumb_h = ((track_h as usize * visible) / options.len().max(1))
+            .max(18)
+            .min(track_h as usize) as u32;
+        let travel = track_h.saturating_sub(thumb_h);
+        let thumb_y = track_y + ((travel as usize * scroll) / max_scroll.max(1)) as u32;
+        p.rounded_rect(track_x, track_y, 4, track_h, 2, pal.border);
+        p.rounded_rect(track_x, thumb_y, 4, thumb_h, 2, pal.muted);
     }
 }
 
@@ -2737,6 +2780,7 @@ mod tests {
             capabilities: vec!["ui".into(), "tray".into()],
             ui: Some(doc),
             tray_item: None,
+            tray_icon_state: None,
         }
     }
 

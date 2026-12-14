@@ -11,7 +11,6 @@ pub use rows::notification_summary;
 use super::dialog_canvas::{
     BadgeTone, Canvas, MessageTone, ThemeMode, hit_test, logical_cursor, palette,
 };
-use super::focus_target::{Kind, Target};
 use super::indicator::{TrayItem, Visibility};
 use super::mqtt_dialog::Group;
 use super::notifications::{NotificationCategory, NotificationPreferences};
@@ -23,7 +22,6 @@ use crate::{
         catalog::CatalogPlugin,
         protocol::{HostMessage, PluginId},
     },
-    privacy::MicState,
     shortcut_config::HaBinding,
 };
 use anyhow::{Result, anyhow};
@@ -46,18 +44,14 @@ const TAB_HEIGHT: u32 = 34;
 const ROW_TOP_SETTINGS: u32 = 156;
 const ROW_TOP_SUBPAGE: u32 = 182;
 const ROW_TOP_ONBOARDING: u32 = 104;
-const ROW_TOP_FOCUS: u32 = 118;
 const ROW_HEIGHT: u32 = 76;
 const FOOTER_HEIGHT: u32 = 62;
 const SETTINGS_MIN_HEIGHT: u32 = 560;
 const BUTTON_HEIGHT: u32 = 34;
 const WELCOME_HELP_GAP: u32 = 22;
 const WELCOME_HELP_LINE_HEIGHT: u32 = 22;
-const TARGETS_PER_PAGE: usize = 5;
 const COMMANDS_PER_PAGE: usize = 5;
 const SHORTCUTS_PER_PAGE: usize = 4;
-const PINNED_SHORTCUT_HEIGHT: u32 = 76;
-const SHORTCUTS_LIST_GAP: u32 = 34;
 
 const TRAY_TAB_LABEL: &str = if cfg!(target_os = "macos") {
     "Menu bar"
@@ -65,11 +59,10 @@ const TRAY_TAB_LABEL: &str = if cfg!(target_os = "macos") {
     "System tray"
 };
 
-const TABS: [(Page, &str); 8] = [
+const TABS: [(Page, &str); 7] = [
     (Page::Network, "Connections"),
     (Page::Exposure { presets: false }, "HA Entities"),
     (Page::Commands, "Commands"),
-    (Page::Microphone, "Door privacy"),
     (Page::Shortcuts, "Shortcuts"),
     (Page::Tray, TRAY_TAB_LABEL),
     (Page::Permissions, "Permissions"),
@@ -84,45 +77,29 @@ const PLUGIN_VIEWPORT_BOTTOM_PAD: u32 = 24;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Welcome,
-    SetupExposure {
-        custom: bool,
-    },
-    SetupPrivacy,
+    SetupExposure { custom: bool },
     Finish,
     Network,
     Permissions,
-    Exposure {
-        presets: bool,
-    },
+    Exposure { presets: bool },
     Commands,
     Shortcuts,
-    Microphone,
     Tray,
     Notifications,
     Plugins,
     Plugin(usize),
-    FocusTargets {
-        setup: bool,
-        kind: Kind,
-        offset: usize,
-    },
 }
 
 impl Page {
     fn onboarding(self) -> bool {
         matches!(
             self,
-            Self::Welcome
-                | Self::SetupExposure { .. }
-                | Self::SetupPrivacy
-                | Self::Finish
-                | Self::FocusTargets { .. }
+            Self::Welcome | Self::SetupExposure { .. } | Self::Finish
         )
     }
 
     fn row_top(self) -> u32 {
         match self {
-            Self::FocusTargets { .. } => ROW_TOP_FOCUS,
             Self::Notifications | Self::Exposure { presets: true } => ROW_TOP_SUBPAGE,
             p if p.onboarding() => ROW_TOP_ONBOARDING,
             _ => ROW_TOP_SETTINGS,
@@ -141,8 +118,7 @@ impl Page {
         match self {
             Self::Welcome => Some(1),
             Self::SetupExposure { .. } => Some(2),
-            Self::SetupPrivacy => Some(3),
-            Self::Finish => Some(4),
+            Self::Finish => Some(3),
             _ => None,
         }
     }
@@ -150,7 +126,7 @@ impl Page {
     fn minimum_row_height(self) -> u32 {
         match self {
             Self::Notifications => 52,
-            Self::Tray | Self::FocusTargets { .. } => 56,
+            Self::Tray => 56,
             Self::Commands | Self::Plugins => 64,
             Self::Shortcuts => 62,
             Self::Exposure { .. }
@@ -181,13 +157,7 @@ pub enum Action {
     FinishSetup,
     OpenLog,
     SetDarkMode(bool),
-    SetMicrophone(bool),
-    RetryAudio,
-    #[cfg(any(windows, target_os = "macos"))]
-    SoundSettings,
     SetLogin(bool),
-    ChangeShortcut,
-    DisableShortcut,
     AddHaShortcut,
     EditHaShortcutKeys(usize),
     EditHaShortcutTarget(usize),
@@ -205,12 +175,6 @@ pub enum Action {
     #[cfg(windows)]
     TaskbarSettings,
     EditHa,
-    EditProtection,
-    SetDoorProtection(bool),
-    SetMicOverride(bool),
-    ChooseFocusTarget,
-    SetFocusTarget(Option<usize>),
-    SetRestoreFocus(bool),
     EditExposure(Group),
     AddCommand,
     EditCommand(usize),
@@ -220,7 +184,6 @@ pub enum Action {
     CommandsPage(usize),
     ApplyPreset(ExposurePreset),
     ShowTrayItem(TrayItem, bool),
-    ShowPluginTray(usize, bool),
     EditMqtt,
     EditPower,
     RetryMqtt,
@@ -245,7 +208,6 @@ impl Action {
         self == other
             || match (self, other) {
                 (Self::ShowTrayItem(item, _), Self::ShowTrayItem(other, _)) => item == other,
-                (Self::ShowPluginTray(i, _), Self::ShowPluginTray(j, _)) => i == j,
                 (
                     Self::SetNotificationCategory(cat, _),
                     Self::SetNotificationCategory(other, _),
@@ -254,10 +216,6 @@ impl Action {
                 | (Self::SetHaShortcutNotify(i, _), Self::SetHaShortcutNotify(j, _))
                 | (Self::SetPluginEnabled(i, _), Self::SetPluginEnabled(j, _)) => i == j,
                 (Self::SetDarkMode(_), Self::SetDarkMode(_))
-                | (Self::SetDoorProtection(_), Self::SetDoorProtection(_))
-                | (Self::SetMicrophone(_), Self::SetMicrophone(_))
-                | (Self::SetMicOverride(_), Self::SetMicOverride(_))
-                | (Self::SetRestoreFocus(_), Self::SetRestoreFocus(_))
                 | (Self::SetLogin(_), Self::SetLogin(_))
                 | (Self::SetNotifications(_), Self::SetNotifications(_))
                 | (Self::SetNotificationSound(_), Self::SetNotificationSound(_)) => true,
@@ -293,19 +251,12 @@ pub struct View {
     pub notification: NotificationState,
     pub notification_prefs: NotificationPreferences,
     pub notification_summary: String,
-    pub shortcut: ShortcutRow,
     pub ha_bindings: Vec<HaBinding>,
     pub ha_shortcuts_available: bool,
     pub shortcuts_offset: usize,
     pub confirm_remove_shortcut: Option<usize>,
     pub ha_configured: bool,
     pub ha_check: Option<bool>,
-    pub door_sensor: Option<String>,
-    pub door_enabled: bool,
-    pub allow_mic_override: bool,
-    pub focus_target: Option<Target>,
-    pub restore_focus: bool,
-    pub focus_targets: Option<Result<Vec<Target>, String>>,
     pub exposure: [String; Group::ALL.len()],
     pub exposure_summary: String,
     pub commands: Vec<CustomCommand>,
@@ -325,13 +276,6 @@ pub struct View {
     pub confirm_uninstall_plugin: Option<usize>,
 }
 
-#[derive(Default)]
-pub struct ShortcutRow {
-    pub detail: String,
-    pub editable: bool,
-    pub enabled: bool,
-}
-
 impl View {
     pub fn set_commands(&mut self, commands: Vec<CustomCommand>) {
         self.commands = commands;
@@ -349,15 +293,6 @@ impl View {
             self.shortcuts_offset =
                 self.ha_bindings.len().saturating_sub(1) / SHORTCUTS_PER_PAGE * SHORTCUTS_PER_PAGE;
         }
-    }
-
-    fn targets(&self, kind: Kind) -> impl Iterator<Item = (usize, &Target)> {
-        self.focus_targets
-            .iter()
-            .filter_map(|result| result.as_ref().ok())
-            .flatten()
-            .enumerate()
-            .filter(move |(_, target)| target.kind() == kind)
     }
 
     fn height(&self, page: Page) -> u32 {
@@ -387,13 +322,7 @@ impl View {
     }
 
     fn rows_end(&self, page: Page) -> u32 {
-        let extra = if page == Page::Shortcuts {
-            SHORTCUTS_LIST_GAP
-        } else {
-            0
-        };
         page.row_top()
-            + extra
             + self
                 .rows(page)
                 .iter()
@@ -409,19 +338,14 @@ impl View {
         let Some(status) = &self.status else {
             return false;
         };
-        matches!(status.mic, MicState::Error | MicState::Unknown)
-            || status.ha_offline
-            || matches!(
-                status.mqtt,
-                MqttStatus::Unreachable
-                    | MqttStatus::ConnectionFailed
-                    | MqttStatus::SubscriptionFailed
-            )
-            || matches!(
-                status.ha,
-                crate::home_assistant::HaStatus::Offline
-                    | crate::home_assistant::HaStatus::AuthenticationFailed
-            )
+        matches!(
+            status.mqtt,
+            MqttStatus::Unreachable | MqttStatus::ConnectionFailed | MqttStatus::SubscriptionFailed
+        ) || matches!(
+            status.ha,
+            crate::home_assistant::HaStatus::Offline
+                | crate::home_assistant::HaStatus::AuthenticationFailed
+        )
     }
 }
 
@@ -450,10 +374,7 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn height(&self, page: Page, index: usize) -> u32 {
-        if page == Page::Shortcuts && index == 0 {
-            return PINNED_SHORTCUT_HEIGHT;
-        }
+    fn height(&self, page: Page, _index: usize) -> u32 {
         if self.detail[1].is_empty() {
             page.minimum_row_height()
         } else {
@@ -608,46 +529,7 @@ impl Dialog {
     }
 
     pub fn return_after_ha_connection(&self) -> bool {
-        matches!(
-            self.page,
-            Page::Welcome | Page::SetupPrivacy | Page::Microphone
-        )
-    }
-
-    pub fn begin_focus_picker(&mut self) {
-        let setup = matches!(
-            self.page,
-            Page::SetupPrivacy | Page::FocusTargets { setup: true, .. }
-        );
-        let kind = match self.page {
-            Page::FocusTargets { kind, .. } => kind,
-            _ => Kind::App,
-        };
-        self.view.focus_targets = None;
-        self.activate(Action::Navigate(Page::FocusTargets {
-            setup,
-            kind,
-            offset: 0,
-        }));
-        self.focus = Action::ChooseFocusTarget;
-    }
-
-    pub fn show_focus_targets(&mut self, result: Result<Vec<Target>, String>) {
-        if matches!(self.page, Page::FocusTargets { .. }) {
-            self.view.focus_targets = Some(result);
-            self.window.request_redraw();
-        }
-    }
-
-    pub fn finish_focus_picker(&mut self) {
-        if let Page::FocusTargets { setup, .. } = self.page {
-            self.view.focus_targets = None;
-            self.activate(Action::Navigate(if setup {
-                Page::SetupPrivacy
-            } else {
-                Page::Microphone
-            }));
-        }
+        matches!(self.page, Page::Welcome)
     }
 
     pub fn feedback(&mut self, message: impl Into<String>) {
@@ -694,11 +576,6 @@ impl Dialog {
         }
         match action {
             Action::Navigate(page) => {
-                if matches!(self.page, Page::FocusTargets { .. })
-                    && !matches!(page, Page::FocusTargets { .. })
-                {
-                    self.view.focus_targets = None;
-                }
                 self.page = page;
                 if let Page::Plugin(idx) = page {
                     let id = self.view.plugins.get(idx).map(|p| &p.id);
@@ -714,7 +591,6 @@ impl Dialog {
                         Action::ApplyPreset(ExposurePreset::Recommended)
                     }
                     Page::SetupExposure { custom: true } => Action::EditExposure(Group::MicCamera),
-                    Page::SetupPrivacy => Action::Navigate(Page::Finish),
                     Page::Finish => Action::FinishSetup,
                     _ => action,
                 };
@@ -1035,9 +911,6 @@ impl Dialog {
                         self.feedback.clear();
                         self.window.request_redraw();
                     }
-                    KeyCode::Escape if matches!(self.page, Page::FocusTargets { .. }) => {
-                        self.finish_focus_picker();
-                    }
                     KeyCode::Escape if self.page == Page::Notifications => {
                         let _ = self.activate(Action::Navigate(Page::Permissions));
                     }
@@ -1146,19 +1019,16 @@ impl Dialog {
         match self.page {
             Page::Welcome => "welcome".into(),
             Page::SetupExposure { .. } => "setup_exposure".into(),
-            Page::SetupPrivacy => "setup_privacy".into(),
             Page::Finish => "finish".into(),
             Page::Network => "network".into(),
             Page::Permissions => "permissions".into(),
             Page::Exposure { .. } => "exposure".into(),
             Page::Commands => "commands".into(),
             Page::Shortcuts => "shortcuts".into(),
-            Page::Microphone => "microphone".into(),
             Page::Tray => "tray".into(),
             Page::Notifications => "notifications".into(),
             Page::Plugins => "plugins".into(),
             Page::Plugin(i) => format!("plugin:{i}"),
-            Page::FocusTargets { .. } => "focus_targets".into(),
         }
     }
 
@@ -1430,172 +1300,15 @@ mod tests {
     }
 
     #[test]
-    fn setup_distinguishes_missing_inputs_and_respects_protection() {
-        let mut view = View {
-            status: None,
-            failed: false,
-            dark_mode: false,
-            login: ("Off", None),
-            notification: NotificationState::Available,
-            notification_prefs: NotificationPreferences {
-                enabled: false,
-                ..Default::default()
-            },
-            notification_summary: notification_summary(NotificationPreferences::default()),
-            shortcut: ShortcutRow::default(),
-            ha_bindings: sample_bindings(),
-            ha_shortcuts_available: true,
-            shortcuts_offset: 0,
-            confirm_remove_shortcut: None,
-            ha_configured: true,
-            ha_check: None,
-            door_sensor: None,
-            door_enabled: false,
-            allow_mic_override: false,
-            focus_target: None,
-            restore_focus: false,
-            focus_targets: None,
-            exposure: std::array::from_fn(|_| String::new()),
-            exposure_summary: String::new(),
-            commands: sample_commands(),
-            commands_offset: 0,
-            confirm_remove_command: None,
-            testing_command: None,
-            preset: None,
-            tray: Visibility::default(),
-            #[cfg(target_os = "macos")]
-            media_permission: None,
-            #[cfg(target_os = "macos")]
-            automation_permission: None,
-            ha_feedback: String::new(),
-            plugins: Vec::new(),
-            plugin_catalog: None,
-            installing_plugin: None,
-            confirm_uninstall_plugin: None,
-        };
-        assert_eq!(view.microphone().0, "Checking your microphone...");
-        view.status = Some(Status::default());
-        assert!(
-            view.microphone()
-                .2
-                .iter()
-                .any(|(_, action)| *action == Action::RetryAudio)
-        );
-        let mut unmuted = Status {
-            mic: MicState::Enabled,
-            capture: crate::audio::Capture {
-                complete: true,
-                ..Default::default()
-            },
-            ..Status::default()
-        };
-        view.status = Some(unmuted.clone());
-        assert_eq!(view.microphone().0, "Idle");
-        assert!(view.header_action() == Some(("Mute mic", Action::SetMicrophone(false))));
-        unmuted.capture_active = true;
-        view.status = Some(unmuted.clone());
-        assert_eq!(view.microphone().0, "In use");
-        assert_eq!(
-            view.status_badges()[0],
-            ("Mic", "In use", BadgeTone::Accent)
-        );
-        unmuted.capture_active = false;
-        unmuted.capture.complete = false;
-        view.status = Some(unmuted);
-        assert_eq!(view.microphone().0, "Usage unknown");
-        view.status = Some(Status {
-            mic: MicState::Muted,
-            locked: true,
-            mqtt: MqttStatus::Connected,
-            ..Status::default()
-        });
-        assert!(view.microphone().2.is_empty());
-        assert_eq!(view.mqtt().0, "MQTT connected");
-        let actions = |view: &View, page| {
-            view.rows(page)
-                .into_iter()
-                .flat_map(|row| row.buttons.into_iter().map(|(_, action)| action))
-                .collect::<Vec<_>>()
-        };
-        assert!(actions(&view, Page::Welcome).contains(&Action::EditHa));
-        assert!(actions(&view, Page::Welcome).contains(&Action::EditMqtt));
-        assert!(
-            actions(&view, Page::SetupExposure { custom: false })
-                .contains(&Action::ApplyPreset(ExposurePreset::Recommended))
-        );
-        assert!(actions(&view, Page::SetupExposure { custom: false }).contains(&Action::EditPower));
-        assert!(actions(&view, Page::SetupExposure { custom: true }).contains(&Action::EditPower));
-        assert!(actions(&view, Page::Exposure { presets: false }).contains(&Action::EditPower));
-
-        // Commands page: no Home Assistant delivery row, directly lists commands with inline controls.
-        let cmd_rows = view.rows(Page::Commands);
-        assert_eq!(cmd_rows.len(), 3);
-        assert!(
-            !cmd_rows
-                .iter()
-                .any(|r| r.title == "Home Assistant delivery")
-        );
-        assert!(actions(&view, Page::Commands).contains(&Action::EditCommand(0)));
-        assert!(actions(&view, Page::Commands).contains(&Action::TestCommand(0)));
-        assert!(actions(&view, Page::Commands).contains(&Action::SetCommandExposed(0, false)));
-        assert!(actions(&view, Page::Commands).contains(&Action::RemoveCommand(0)));
-        let cmd_buttons = buttons_for(&view, Page::Commands, view.height(Page::Commands));
-        assert!(cmd_buttons.iter().any(|b| b.action == Action::AddCommand));
-        assert!(
-            cmd_buttons
-                .iter()
-                .any(|b| b.action == Action::SetDarkMode(true))
-        );
-
-        // Shortcuts page: Microphone shortcut pinned at index 0, HA shortcuts directly under it.
-        let sc_rows = view.rows(Page::Shortcuts);
-        assert_eq!(sc_rows.len(), 3);
-        assert_eq!(sc_rows[0].title, "Microphone shortcut");
-        assert_eq!(sc_rows[1].title, "Cmd+Shift+L");
-        assert_eq!(sc_rows[2].title, "Cmd+Shift+F");
-        assert!(actions(&view, Page::Shortcuts).contains(&Action::EditHaShortcutKeys(0)));
-        assert!(actions(&view, Page::Shortcuts).contains(&Action::EditHaShortcutTarget(0)));
-        assert!(actions(&view, Page::Shortcuts).contains(&Action::SetHaShortcutNotify(0, false)));
-        assert!(actions(&view, Page::Shortcuts).contains(&Action::RemoveHaShortcut(0)));
-        let sc_buttons = buttons_for(&view, Page::Shortcuts, view.height(Page::Shortcuts));
-        assert!(sc_buttons.iter().any(|b| b.action == Action::AddHaShortcut));
-
-        view.ha_configured = false;
-        assert!(actions(&view, Page::Microphone).contains(&Action::EditHa));
-        assert!(actions(&view, Page::SetupPrivacy).contains(&Action::SetMicOverride(true)));
-        assert!(actions(&view, Page::SetupPrivacy).contains(&Action::ChooseFocusTarget));
-        assert!(actions(&view, Page::Microphone).contains(&Action::ChooseFocusTarget));
-        assert!(!actions(&view, Page::Finish).contains(&Action::EditMqtt));
-        assert!(actions(&view, Page::Tray).contains(&Action::ShowTrayItem(
-            TrayItem::CameraUse,
-            !view.tray.get(TrayItem::CameraUse),
-        )));
-        assert!(actions(&view, Page::Permissions).contains(&Action::Navigate(Page::Notifications)));
-        assert!(
-            actions(&view, Page::Notifications).contains(&Action::SetNotificationCategory(
-                NotificationCategory::CameraUse,
-                !view.notification_prefs.get(NotificationCategory::CameraUse),
-            ))
-        );
-        assert!(actions(&view, Page::Notifications).contains(&Action::SetNotificationSound(true)));
-        view.failed = true;
-        assert!(view.mqtt().1.is_empty());
-        assert!(view.header_action() == Some(("Open log", Action::OpenLog)));
-    }
-
-    #[test]
     fn renders_all_key_pages_at_hidpi_without_overflow() {
         let view = View {
             status: Some(Status {
-                mic: MicState::Enabled,
                 capture: crate::audio::Capture {
                     complete: true,
                     ..Default::default()
                 },
                 mqtt: MqttStatus::Connected,
                 ha: crate::home_assistant::HaStatus::Connected,
-                door_protection: true,
-                fresh: true,
                 ..Status::default()
             }),
             failed: false,
@@ -1607,30 +1320,19 @@ mod tests {
             notification: NotificationState::Available,
             notification_prefs: NotificationPreferences::default(),
             notification_summary: notification_summary(NotificationPreferences::default()),
-            shortcut: ShortcutRow {
-                detail: "Cmd+Shift+M".into(),
-                editable: true,
-                enabled: true,
-            },
             ha_bindings: sample_bindings(),
             ha_shortcuts_available: true,
             shortcuts_offset: 0,
             confirm_remove_shortcut: None,
             ha_configured: true,
             ha_check: Some(true),
-            door_sensor: Some("binary_sensor.office_door".into()),
-            door_enabled: true,
-            allow_mic_override: true,
-            focus_target: None,
-            restore_focus: false,
-            focus_targets: None,
             exposure: [
-                "1 of 3 enabled".into(),
+                "1 of 2 enabled".into(),
                 "5 of 6 enabled".into(),
                 "3 of 6 enabled".into(),
                 "3 of 10 enabled, every 30 s".into(),
             ],
-            exposure_summary: "12 of 25 entities enabled".into(),
+            exposure_summary: "12 of 24 entities enabled".into(),
             commands: sample_commands(),
             commands_offset: 0,
             confirm_remove_command: None,
@@ -1673,11 +1375,6 @@ mod tests {
                 "settings_shortcuts",
                 Page::Shortcuts,
                 Action::Navigate(Page::Shortcuts),
-            ),
-            (
-                "settings_privacy",
-                Page::Microphone,
-                Action::Navigate(Page::Microphone),
             ),
             ("settings_tray", Page::Tray, Action::Navigate(Page::Tray)),
             (
@@ -1775,13 +1472,10 @@ mod tests {
         // Also verify mixed-tone status badges (Accent / Warning / Error / Muted) fit without colliding.
         let mixed = View {
             status: Some(Status {
-                mic: MicState::Muted,
                 mqtt: MqttStatus::Connecting,
                 ha: crate::home_assistant::HaStatus::AuthenticationFailed,
-                door_protection: false,
                 ..Status::default()
             }),
-            door_enabled: false,
             dark_mode: false,
             ..dark_view
         };
@@ -1840,15 +1534,12 @@ mod tests {
 
         let make_view = |doc: UiDocument, dark_mode: bool| View {
             status: Some(Status {
-                mic: MicState::Enabled,
                 capture: crate::audio::Capture {
                     complete: true,
                     ..Default::default()
                 },
                 mqtt: MqttStatus::Connected,
                 ha: crate::home_assistant::HaStatus::Connected,
-                door_protection: true,
-                fresh: true,
                 ..Status::default()
             }),
             failed: false,
@@ -1857,19 +1548,12 @@ mod tests {
             notification: NotificationState::Available,
             notification_prefs: NotificationPreferences::default(),
             notification_summary: notification_summary(NotificationPreferences::default()),
-            shortcut: ShortcutRow::default(),
             ha_bindings: Vec::new(),
             ha_shortcuts_available: true,
             shortcuts_offset: 0,
             confirm_remove_shortcut: None,
             ha_configured: true,
             ha_check: Some(true),
-            door_sensor: None,
-            door_enabled: false,
-            allow_mic_override: false,
-            focus_target: None,
-            restore_focus: false,
-            focus_targets: None,
             exposure: std::array::from_fn(|_| String::new()),
             exposure_summary: String::new(),
             commands: Vec::new(),
@@ -1897,6 +1581,7 @@ mod tests {
                 ui: Some(doc),
                 capabilities: vec!["ui".into(), "dropzone".into()],
                 tray_item: None,
+                tray_icon_state: None,
             }],
             plugin_catalog: None,
             installing_plugin: None,

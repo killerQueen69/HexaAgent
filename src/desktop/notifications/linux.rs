@@ -1,5 +1,5 @@
 use super::{
-    super::mic_icon, LocalAction, LocalNotification, MAX_STACKED_NOTIFICATIONS, NotificationStack,
+    super::app_icon, LocalAction, LocalNotification, MAX_STACKED_NOTIFICATIONS, NotificationStack,
 };
 use crate::{
     agent::{InboundNotification, NotificationActionEvent},
@@ -55,14 +55,10 @@ impl Notifications {
     }
 
     pub fn show_local(&self, notification: &LocalNotification) -> Result<()> {
-        let icon = mic_icon::notification_png(&self.config, notification.icon)
-            .map_err(|error| {
-                log(
-                    &self.config,
-                    &format!("Notification icon failed: {error:#}"),
-                )
-            })
-            .ok();
+        let icon = app_icon::notification_png(&self.config, notification.icon);
+        if icon.is_none() {
+            log(&self.config, "Notification icon unavailable");
+        }
         let prev_id = match notification.replace_tag {
             Some(tag) => self
                 .tag_ids

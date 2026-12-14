@@ -135,12 +135,8 @@ impl AudioEvents {
         self.watch.take();
     }
 
-    pub(super) fn backstop_interval(&self, protected: bool, locked: bool) -> Option<Duration> {
-        // Keep the locked Windows interval pending native device and wake qualification.
-        let needs_backstop = !matches!(self.state, Subscription::Ready)
-            || (protected && !self.power_ready)
-            || (cfg!(windows) && locked);
-        needs_backstop.then_some(Duration::from_millis(if locked { 250 } else { 750 }))
+    pub(super) fn backstop_interval(&self) -> Option<Duration> {
+        (!matches!(self.state, Subscription::Ready)).then_some(Duration::from_millis(750))
     }
 }
 
@@ -202,21 +198,8 @@ mod tests {
     #[test]
     fn idle_backstop_depends_on_observer_coverage() {
         let mut events = AudioEvents::new(Instant::now());
-        assert_eq!(
-            events.backstop_interval(false, false),
-            Some(Duration::from_millis(750))
-        );
+        assert_eq!(events.backstop_interval(), Some(Duration::from_millis(750)));
         events.ready();
-        assert_eq!(events.backstop_interval(false, false), None);
-        assert_eq!(
-            events.backstop_interval(true, true),
-            Some(Duration::from_millis(250))
-        );
-        events.set_power_ready(true);
-        assert_eq!(events.backstop_interval(true, false), None);
-        assert_eq!(
-            events.backstop_interval(true, true),
-            cfg!(windows).then_some(Duration::from_millis(250))
-        );
+        assert_eq!(events.backstop_interval(), None);
     }
 }

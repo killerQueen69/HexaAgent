@@ -2,6 +2,7 @@
 //! Zero async runtime (`std::thread` + `std::sync::mpsc`) for minimal idle RSS (~3-6 MB).
 mod engine;
 mod history;
+mod mcp;
 mod media;
 mod pdf;
 mod protocol;
@@ -465,7 +466,27 @@ fn emit_all_sync_state<W: Write>(out: &mut W, app: &AppState) {
     );
 }
 
+fn parse_mcp_args() -> Option<Option<PathBuf>> {
+    let mut args = std::env::args().skip(1);
+    let mut mcp_mode = false;
+    let mut data_dir = None;
+    while let Some(arg) = args.next() {
+        if arg == "--mcp" {
+            mcp_mode = true;
+        } else if arg == "--data-dir" {
+            data_dir = args.next().map(PathBuf::from);
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            data_dir = Some(PathBuf::from(val));
+        }
+    }
+    mcp_mode.then_some(data_dir)
+}
+
 fn main() -> Result<()> {
+    if let Some(data_dir) = parse_mcp_args() {
+        return mcp::run_stdio(mcp::resolve_data_dir(data_dir));
+    }
+
     let (ev_tx, ev_rx) = mpsc::channel::<AppEvent>();
 
     let stdin_tx = ev_tx.clone();
@@ -657,6 +678,12 @@ fn main() -> Result<()> {
                                     actions: Vec::new(),
                                 },
                             );
+                        }
+                        WatcherEvent::ConfigReloaded(next_cfg) => {
+                            state.cfg = next_cfg;
+                            state.ui.ensure_selection(&state.cfg);
+                            emit_ha_register(&mut stdout, state);
+                            emit_all_sync_state(&mut stdout, state);
                         }
                     }
                 }
@@ -1180,6 +1207,11 @@ fn handle_toggle(app: &mut AppState, id: &str, value: bool) -> SyncFlags {
     match id {
         "cfg_ignore_hidden" => {
             app.cfg.ignore_hidden = value;
+            app.save_and_reload();
+            return flags;
+        }
+        "cfg_mcp_enabled" => {
+            app.cfg.mcp_enabled = value;
             app.save_and_reload();
             return flags;
         }

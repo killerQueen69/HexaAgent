@@ -342,12 +342,34 @@ pub fn build_http_client(
     identity: &Identity,
     expected_fp: Option<String>,
 ) -> Result<reqwest::Client> {
-    let is_pinned = expected_fp.is_some();
+    let max_idle = if expected_fp.is_some() { 1 } else { 2 };
+    build_http_client_inner(identity, expected_fp, max_idle)
+}
+
+/// Build an HTTP client with idle pooling disabled so non-replayable streaming file uploads
+/// always open a fresh TCP+TLS socket instead of failing on a stale keep-alive connection.
+pub fn build_upload_client(
+    identity: &Identity,
+    expected_fp: Option<String>,
+) -> Result<reqwest::Client> {
+    build_http_client_inner(identity, expected_fp, 0)
+}
+
+fn build_http_client_inner(
+    identity: &Identity,
+    expected_fp: Option<String>,
+    max_idle_per_host: usize,
+) -> Result<reqwest::Client> {
     let tls_cfg = identity.client_config(expected_fp)?;
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(tls_cfg)
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
-        .pool_max_idle_per_host(if is_pinned { 1 } else { 2 })
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_keepalive_interval(Duration::from_secs(15))
+        .tcp_keepalive_retries(6)
+        .pool_max_idle_per_host(max_idle_per_host)
         .pool_idle_timeout(Duration::from_secs(30))
         .build()?;
     Ok(client)

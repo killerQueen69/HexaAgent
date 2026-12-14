@@ -6,7 +6,8 @@ pub mod supervisor;
 use crate::logging::log;
 use anyhow::{Context, Result, ensure};
 use protocol::{
-    HostMessage, PROTOCOL_VERSION, PluginId, PluginMessage, PluginTrayItem, Tone, UiDocument,
+    HostMessage, PROTOCOL_VERSION, PluginId, PluginMessage, PluginTrayItem, Tone, TrayIconState,
+    UiDocument,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +68,7 @@ pub struct PluginSnapshot {
     pub capabilities: Vec<String>,
     pub ui: Option<UiDocument>,
     pub tray_item: Option<PluginTrayItem>,
+    pub tray_icon_state: Option<TrayIconState>,
 }
 
 impl PluginSnapshot {
@@ -95,6 +97,7 @@ struct PluginRecord {
     detail: String,
     ui: Option<UiDocument>,
     tray_item: Option<PluginTrayItem>,
+    tray_icon_state: Option<TrayIconState>,
     generation: u64,
     process: Option<PluginProcess>,
 }
@@ -115,6 +118,7 @@ impl PluginRecord {
             capabilities: self.manifest.capabilities.clone(),
             ui: self.ui.clone(),
             tray_item: self.tray_item.clone(),
+            tray_icon_state: self.tray_icon_state,
         }
     }
 }
@@ -211,6 +215,7 @@ impl PluginManager {
                     detail: String::new(),
                     ui: None,
                     tray_item: None,
+                    tray_icon_state: None,
                     generation: 0,
                     process: None,
                 });
@@ -231,6 +236,21 @@ impl PluginManager {
 
     pub fn snapshots(&self) -> Vec<PluginSnapshot> {
         self.records.iter().map(PluginRecord::snapshot).collect()
+    }
+
+    pub fn has_capability(&self, id: &PluginId, cap: &str) -> bool {
+        self.records
+            .iter()
+            .find(|r| &r.manifest.id == id)
+            .is_some_and(|r| r.manifest.capabilities.iter().any(|c| c == cap))
+    }
+
+    pub fn running_ids_with_capability(&self, cap: &str) -> Vec<PluginId> {
+        self.records
+            .iter()
+            .filter(|r| r.process.is_some() && r.manifest.capabilities.iter().any(|c| c == cap))
+            .map(|r| r.manifest.id.clone())
+            .collect()
     }
 
     pub fn plugin_id_at(&self, index: usize) -> Option<PluginId> {
@@ -370,10 +390,11 @@ impl PluginManager {
                     PluginMessage::Ui { doc } => {
                         rec.ui = Some(doc.clone());
                     }
-                    PluginMessage::Tray { item }
+                    PluginMessage::Tray { item, icon_state }
                         if rec.manifest.capabilities.iter().any(|c| c == "tray") =>
                     {
                         rec.tray_item = item.clone();
+                        rec.tray_icon_state = *icon_state;
                     }
                     _ => {}
                 }
@@ -391,6 +412,7 @@ impl PluginManager {
                 rec.process.as_ref()?;
                 rec.process = None;
                 rec.tray_item = None;
+                rec.tray_icon_state = None;
                 if rec.enabled {
                     let tail = last_stderr.last().cloned().unwrap_or_default();
                     rec.state = PluginState::Crashed {
@@ -437,6 +459,7 @@ impl PluginManager {
         rec.tone = Tone::Accent;
         rec.detail.clear();
         rec.tray_item = None;
+        rec.tray_icon_state = None;
         let cb = Arc::clone(&self.on_event);
         match PluginProcess::spawn(
             rec.manifest.id.clone(),
@@ -477,6 +500,7 @@ impl PluginManager {
         rec.tone = Tone::Neutral;
         rec.detail.clear();
         rec.tray_item = None;
+        rec.tray_icon_state = None;
     }
 }
 

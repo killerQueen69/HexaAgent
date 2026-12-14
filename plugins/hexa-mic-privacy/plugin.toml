@@ -1,0 +1,8 @@
+protocol = 1
+id = "mic-privacy"
+name = "Hexa-MicPrivacy"
+version = "0.1.0"
+description = "Door-sensor microphone privacy lock, focus-on-open, and global mic mute"
+bin = "hexa-mic-privacy"
+autostart = true
+capabilities = ["ui", "tray", "notifications", "ha", "ha_api", "hotkey"]

@@ -180,6 +180,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIconState {
+    #[default]
+    Normal,
+    Muted,
+    Mixed,
+    Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginTrayItem {
     pub label: String,
@@ -363,6 +373,8 @@ pub enum PluginMessage {
     Tray {
         #[serde(default)]
         item: Option<PluginTrayItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_state: Option<TrayIconState>,
     },
     Notify {
         id: String,
@@ -395,6 +407,10 @@ pub enum PluginMessage {
     HaState {
         id: String,
         state: String,
+    },
+    RegisterHotkey {
+        id: String,
+        chord: String,
     },
 }
 
@@ -443,6 +459,19 @@ pub enum HostMessage {
     HaCommand {
         id: String,
         payload: String,
+    },
+    HaConfig {
+        url: String,
+        token: String,
+    },
+    HotkeyPressed {
+        id: String,
+    },
+    HotkeyResult {
+        id: String,
+        ok: bool,
+        #[serde(default)]
+        error: String,
     },
     Shutdown,
 }
@@ -533,13 +562,20 @@ mod tests {
                 enabled: true,
                 action_id: Some("tray_toggle_pause".into()),
             }),
+            icon_state: None,
         };
         let encoded = serde_json::to_string(&tray_msg).unwrap();
         let decoded: PluginMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, tray_msg);
 
         let clear_msg: PluginMessage = serde_json::from_str(r#"{"type":"tray"}"#).unwrap();
-        assert_eq!(clear_msg, PluginMessage::Tray { item: None });
+        assert_eq!(
+            clear_msg,
+            PluginMessage::Tray {
+                item: None,
+                icon_state: None,
+            }
+        );
 
         let doc = UiDocument {
             hide_host_header: false,

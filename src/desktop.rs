@@ -4,18 +4,17 @@ use anyhow::Context;
 use anyhow::Result;
 use std::{ffi::OsString, path::PathBuf};
 
+mod app_icon;
 mod commands_dialog;
 mod dialog_canvas;
 mod event_loop;
 mod file_picker;
-mod focus_target;
 mod ha_dialog;
 mod indicator;
 #[cfg(any(windows, target_os = "linux"))]
 mod login_startup;
 #[cfg(target_os = "macos")]
 mod macos_setup;
-mod mic_icon;
 mod mqtt_dialog;
 mod notifications;
 mod power_permissions;

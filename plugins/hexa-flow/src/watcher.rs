@@ -54,6 +54,7 @@ pub enum WatcherEvent {
         title: String,
         message: String,
     },
+    ConfigReloaded(FlowConfig),
 }
 
 struct PendingFile {
@@ -109,6 +110,7 @@ impl WatcherHandle {
 enum LoopMsg {
     Cmd(WatcherCmd),
     FsPath(PathBuf),
+    ConfigFileChanged,
 }
 
 fn watcher_loop(
@@ -142,6 +144,31 @@ fn watcher_loop(
     let mut suppress: HashMap<PathBuf, Instant> = HashMap::new();
     let mut regex_cache = RegexCache::default();
 
+    // Watch data_dir/config.toml so external edits (e.g. `hexa-flow --mcp`) hot-reload live.
+    let _config_watcher = {
+        let tx = mux_tx.clone();
+        RecommendedWatcher::new(
+            move |res: notify::Result<Event>| {
+                if let Ok(ev) = res
+                    && ev.paths.iter().any(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"))
+                    })
+                {
+                    let _ = tx.send(LoopMsg::ConfigFileChanged);
+                }
+            },
+            NotifyConfig::default(),
+        )
+        .ok()
+        .and_then(|mut w| {
+            let _ = fs::create_dir_all(&data_dir);
+            w.watch(&data_dir, RecursiveMode::NonRecursive).ok()?;
+            Some(w)
+        })
+    };
+
     rebuild_watcher(
         &config,
         &roots,
@@ -172,6 +199,51 @@ fn watcher_loop(
         if let Some(m) = msg {
             match m {
                 LoopMsg::Cmd(WatcherCmd::Shutdown) => break,
+                LoopMsg::ConfigFileChanged => {
+                    if let Ok(next_cfg) = FlowConfig::load(&data_dir)
+                        && next_cfg != config
+                    {
+                        let was_paused = config.paused;
+                        let cap_changed = config.history_limit != next_cfg.history_limit;
+                        config = next_cfg;
+                        regex_cache.clear();
+                        let prev_denied = denied_folders.clone();
+                        prune_denied_folders(&config, &mut denied_folders);
+                        if cap_changed {
+                            history.set_cap(config.history_limit);
+                            let _ = history.save(&data_dir);
+                            let _ = event_tx.send(WatcherEvent::HistorySnapshot {
+                                entries: history.entries.clone(),
+                                last_match: None,
+                                banner: None,
+                            });
+                        }
+                        if config.paused {
+                            pending.clear();
+                            pending.shrink_to_fit();
+                            watcher = None;
+                            watched_entries.clear();
+                        } else if was_paused
+                            || watcher.is_none()
+                            || folders_changed(&config, &roots, &watched_entries, &denied_folders)
+                        {
+                            rebuild_watcher(
+                                &config,
+                                &roots,
+                                &mux_tx,
+                                &mut watcher,
+                                &mut watched_entries,
+                                &mut denied_folders,
+                                &BTreeSet::new(),
+                            );
+                        }
+                        if denied_folders != prev_denied {
+                            let _ =
+                                event_tx.send(WatcherEvent::FolderAccess(denied_folders.clone()));
+                        }
+                        let _ = event_tx.send(WatcherEvent::ConfigReloaded(config.clone()));
+                    }
+                }
                 LoopMsg::Cmd(WatcherCmd::ReloadConfig {
                     config: next_cfg,
                     probe_folders,
@@ -664,7 +736,7 @@ fn folder_id_for_path(path: &Path, entries: &[WatchedEntry]) -> Option<String> {
     None
 }
 
-fn collect_folder_files(
+pub(crate) fn collect_folder_files(
     config: &FlowConfig,
     roots: &DirRoots,
     only_folder_id: Option<&str>,

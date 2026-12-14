@@ -6,8 +6,7 @@ use self::runtime::notification_state;
 use self::runtime::spawn_linux_reexec;
 use self::runtime::{
     HaJob, SetupViewInput, UiResources, exposure, focus_active_dialog, load_theme_mode, login_row,
-    open_setup_dialog, run_ha_actions, save_theme_mode, setup_view, shortcut_row,
-    test_ha_connection,
+    open_setup_dialog, run_ha_actions, save_theme_mode, setup_view, test_ha_connection,
 };
 #[cfg(target_os = "macos")]
 use super::dialog_canvas;
@@ -21,9 +20,8 @@ use super::{
     commands_dialog::{self, Choice as CommandsChoice},
     dialog_canvas::ThemeMode,
     file_picker,
-    focus_target::{self, Target as FocusTarget},
     ha_dialog::{self, Choice as HaChoice},
-    indicator::{Indicator, can_mute, mute_toggle},
+    indicator::Indicator,
     mqtt_dialog::{self, Choice as MqttChoice, Dialog},
     notifications::{
         LocalAction, LocalNotification, NotificationCategory, NotificationPreferences,
@@ -33,7 +31,7 @@ use super::{
     power_permissions,
     recorder::{Choice, Recorder},
     setup_dialog::{self, Action as SetupAction, Page as SetupPage, PluginUiAction},
-    shortcut::{Shortcut, apply_binding, apply_ha, shortcut_problem},
+    shortcut::{Shortcut, apply_ha, shortcut_problem},
     wake_adapter,
 };
 #[cfg(target_os = "macos")]
@@ -96,7 +94,6 @@ pub(super) enum UiEvent {
     InboundNotification(InboundNotification),
     LocalAction(LocalAction),
     RemoteAction(RemoteActionEvent),
-    FocusTargets(WindowId, u64, Result<Vec<FocusTarget>, String>),
     WakeMac(WindowId, String),
     MqttSave(
         WindowId,
@@ -232,7 +229,6 @@ pub(super) fn run(
     let mut ha_dialog: Option<ha_dialog::Dialog> = None;
     let mut ha_feedback = String::new();
     let mut ha_check = None;
-    let mut focus_request = 0u64;
     let mut setup_cmd_test_request = 0u64;
     let mut theme_mode = match load_theme_mode(&path) {
         Ok(mode) => mode,
@@ -244,7 +240,7 @@ pub(super) fn run(
             ThemeMode::System
         }
     };
-    let mut ha_settings = match HaSettings::load(&path) {
+    let ha_settings = match HaSettings::load(&path) {
         Ok(settings) => settings,
         Err(error) => {
             log(
@@ -252,10 +248,7 @@ pub(super) fn run(
                 &format!("Home Assistant settings could not be read: {error:#}"),
             );
             ha_feedback = "Could not read Home Assistant settings.".into();
-            HaSettings {
-                enabled: Some(true),
-                ..HaSettings::default()
-            }
+            HaSettings::default()
         }
     };
     let config = Config::load(&path).unwrap_or_default();
@@ -270,9 +263,6 @@ pub(super) fn run(
             super::indicator::Visibility::default()
         }
     };
-    if ha_settings.enabled.is_none() {
-        ha_settings.enabled = Some(config.door_protection);
-    }
     let mut ha_settings = Arc::new(ha_settings);
     let mut ha_bindings = match shortcut_config::load_ha(&path) {
         Ok(bindings) => Some(bindings),
@@ -369,9 +359,7 @@ pub(super) fn run(
                         || crate::mqtt_config::Entity::MEDIA_KEY_CONTROLS
                             .into_iter()
                             .any(|entity| config.exposes(entity))
-                        || config.exposes(crate::mqtt_config::Entity::ActiveWindow)
-                        || ha_settings.focus_on_open.is_some()
-                        || ha_settings.restore_focus_on_close;
+                        || config.exposes(crate::mqtt_config::Entity::ActiveWindow);
                     let _ = thread::Builder::new()
                         .name("macos-device-control".into())
                         .spawn(move || {
@@ -419,18 +407,6 @@ pub(super) fn run(
                     } else {
                         match Shortcut::new() {
                             Ok(mut h) => {
-                                match crate::shortcut_config::load(&path)
-                                    .and_then(|binding| h.change(&binding))
-                                {
-                                    Ok(()) => (),
-                                    Err(e) => {
-                                        shortcut_issue = Some("Could not register shortcut");
-                                        log(
-                                            &path,
-                                            &format!("Global shortcut startup failed: {e:#}"),
-                                        );
-                                    }
-                                }
                                 if let Some(bindings) = &ha_bindings {
                                     for binding in bindings {
                                         if let Err(error) = h.replace_ha(None, Some(binding.clone())) {
@@ -442,7 +418,6 @@ pub(super) fn run(
                                 shortcut = Some(h);
                             }
                             Err(e) => {
-                                shortcut_issue = Some("Shortcut unavailable");
                                 log(
                                     &path,
                                     &format!("Global shortcut initialization failed: {e:#}"),
@@ -457,7 +432,6 @@ pub(super) fn run(
                         failed: false,
                         notification_prefs,
                         notifications: notifications.as_ref(),
-                        shortcut: shortcut_row(shortcut.as_ref(), shortcut_issue),
                         ha_bindings: ha_bindings.clone().unwrap_or_default(),
                         ha_shortcuts_available: shortcut.is_some() && ha_bindings.is_some(),
                         ha_settings: &ha_settings,
@@ -487,7 +461,6 @@ pub(super) fn run(
                                 rx,
                                 tx,
                                 |s| { let _ = proxy.send_event(UiEvent::Status(s)); },
-                                focus_target::worker(path.clone()),
                                 |alert| {
                                     let _ = proxy.send_event(UiEvent::InboundNotification(alert));
                                 },
@@ -586,6 +559,9 @@ pub(super) fn run(
                     && plugin_manager.is_current_generation(&plugin_id, &event);
                 if was_exit {
                     let _ = tx.send(Message::PluginHaRemove(plugin_id.clone()));
+                    if let Some(h) = shortcut.as_mut() {
+                        h.clear_plugin_hotkeys(&plugin_id);
+                    }
                 }
                 let mut sync_tray = was_exit;
                 if let Some(msg) = plugin_manager.handle_event(&plugin_id, event) {
@@ -665,8 +641,33 @@ pub(super) fn run(
                         PluginMessage::Tray { .. } => {
                             sync_tray = true;
                         }
-                        PluginMessage::Ready { .. }
-                        | PluginMessage::Status { .. }
+                        PluginMessage::RegisterHotkey { id, chord } => {
+                            if plugin_manager.has_capability(&plugin_id, "hotkey") {
+                                let (ok, error) = match shortcut.as_mut() {
+                                    Some(h) => match h.set_plugin_hotkey(&plugin_id, &id, &chord) {
+                                        Ok(()) => (true, String::new()),
+                                        Err(err) => (false, shortcut_problem(&err)),
+                                    },
+                                    None => (false, "Global shortcuts unavailable".into()),
+                                };
+                                let _ = plugin_manager.send(
+                                    &plugin_id,
+                                    &HostMessage::HotkeyResult { id, ok, error },
+                                );
+                            }
+                        }
+                        PluginMessage::Ready { .. } => {
+                            if plugin_manager.has_capability(&plugin_id, "ha_api") {
+                                let _ = plugin_manager.send(
+                                    &plugin_id,
+                                    &HostMessage::HaConfig {
+                                        url: ha_settings.url.clone(),
+                                        token: ha_settings.token.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        PluginMessage::Status { .. }
                         | PluginMessage::Ui { .. } => {}
                     }
                 }
@@ -717,7 +718,6 @@ pub(super) fn run(
                                     failed,
                                     notification_prefs,
                                     notifications: notifications.as_ref(),
-                                    shortcut: shortcut_row(shortcut.as_ref(), shortcut_issue),
                                     ha_bindings: ha_bindings.clone().unwrap_or_default(),
                                     ha_shortcuts_available: shortcut.is_some()
                                         && ha_bindings.is_some(),
@@ -853,19 +853,11 @@ pub(super) fn run(
             }
             Event::UserEvent(UiEvent::LocalAction(action)) => {
                 match action {
-                    LocalAction::Unmute => {
-                        if status.can_unmute() {
-                            let _ = tx.send(Message::Local(Command::Unmute));
-                        }
-                    }
                     LocalAction::CancelShutdown => {
                         let _ = tx.send(Message::Local(Command::CancelShutdown));
                     }
-                    LocalAction::OpenSettingsNetwork | LocalAction::OpenSettingsPrivacy => {
-                        let page = match action {
-                            LocalAction::OpenSettingsPrivacy => SetupPage::Microphone,
-                            _ => SetupPage::Network,
-                        };
+                    LocalAction::OpenSettingsNetwork => {
+                        let page = SetupPage::Network;
                         if let Some(dialog) = &mut setup {
                             if mqtt_dialog.as_ref().is_some_and(Dialog::is_saving) {
                                 dialog.show();
@@ -886,7 +878,6 @@ pub(super) fn run(
                                 failed,
                                 notification_prefs,
                                 notifications: notifications.as_ref(),
-                                shortcut: shortcut_row(shortcut.as_ref(), shortcut_issue),
                                 ha_bindings: ha_bindings.clone().unwrap_or_default(),
                                 ha_shortcuts_available: shortcut.is_some() && ha_bindings.is_some(),
                                 ha_settings: &ha_settings,
@@ -909,11 +900,6 @@ pub(super) fn run(
                             );
                         }
                     }
-                }
-            }
-            Event::UserEvent(UiEvent::FocusTargets(window, request, result)) if request == focus_request => {
-                if let Some(dialog) = setup.as_mut().filter(|d| d.window.id() == window) {
-                    dialog.show_focus_targets(result);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -972,7 +958,6 @@ pub(super) fn run(
                                 failed,
                                 notification_prefs,
                                 notifications: notifications.as_ref(),
-                                shortcut: shortcut_row(shortcut.as_ref(), shortcut_issue),
                                 ha_bindings: ha_bindings.clone().unwrap_or_default(),
                                 ha_shortcuts_available: shortcut.is_some() && ha_bindings.is_some(),
                                 ha_settings: &ha_settings,
@@ -1012,15 +997,9 @@ pub(super) fn run(
                         *flow = ControlFlow::ExitWithCode(1);
                         return;
                     }
-                    if !failed {
-                        let command = if e.id == t.mute_toggle.id() {
-                            mute_toggle(&status).1
-                        } else if e.id == t.quit.id() && status.can_quit() {
-                            Some(Command::Quit)
-                        } else {
-                            None
-                        };
-                        if let Some(c) = command {
+                    if !failed && e.id == t.quit.id() {
+                        let c = Command::Quit;
+                        {
                             if matches!(c, Command::Quit) {
                                 if tx.send(Message::Local(c)).is_err() {
                                     UiResources {
@@ -1049,25 +1028,23 @@ pub(super) fn run(
             }
             Event::UserEvent(UiEvent::Hotkey(e)) => {
                 if let Some(h) = shortcut.as_mut() {
-                    let mic = h.pressed(e);
                     let ha = h.pressed_ha(e);
+                    let plugin_hk = h.pressed_plugin(e);
                     if let Some(r) = recorder.as_mut() {
                         // The system may deliver a registered chord here instead of
                         // forwarding it to the recorder window.
-                        if r.is_focused() {
-                            if mic {
-                                r.record(h.binding.clone());
-                            } else if let Some(binding) = ha {
-                                r.record(binding.chord);
-                            }
+                        if r.is_focused()
+                            && let Some(binding) = ha
+                        {
+                            r.record(binding.chord);
                         }
                     } else if !failed
                         && mqtt_dialog.is_none()
                         && commands_dialog.is_none()
                         && ha_dialog.is_none()
                     {
-                        if mic {
-                            let _ = tx.send(Message::Local(Command::Toggle));
+                        if let Some((plugin_id, id)) = plugin_hk {
+                            let _ = plugin_manager.send(&plugin_id, &HostMessage::HotkeyPressed { id });
                         } else if let Some(binding) = ha {
                             let generation = ha_generation.load(Ordering::Relaxed);
                             let job = HaJob {
@@ -1211,7 +1188,7 @@ pub(super) fn run(
                                         )),
                                     }
                                 } else {
-                                    apply_binding(&mut shortcut, &path, &chord)
+                                    Err(anyhow::anyhow!("No shortcut recording active"))
                                 };
                                 match result {
                                     Ok(()) => {
@@ -1237,11 +1214,6 @@ pub(super) fn run(
                                                 setup_dlg.feedback("Shortcut saved.");
                                                 setup_dlg.restore_window();
                                             }
-                                        } else {
-                                            shortcut_issue = None;
-                                            setup_dlg.view.shortcut =
-                                                shortcut_row(shortcut.as_ref(), shortcut_issue);
-                                            setup_dlg.restore_window();
                                         }
                                     }
                                     Err(e) => {
@@ -1266,7 +1238,7 @@ pub(super) fn run(
                         Some(HaChoice::Test(request, settings)) => {
                             test_ha_connection(ha_proxy.clone(), window_id, request, settings);
                         }
-                        Some(HaChoice::Save(settings, page)) => match settings.save(&path) {
+                        Some(HaChoice::Save(settings, _page)) => match settings.save(&path) {
                             Ok(()) => {
                                 let connection_changed = ha_settings.url != settings.url
                                     || ha_settings.token != settings.token;
@@ -1275,36 +1247,37 @@ pub(super) fn run(
                                     ha_check = Some(true);
                                 }
                                 ha_settings = Arc::new(settings.clone());
+                                if connection_changed {
+                                    let msg = HostMessage::HaConfig {
+                                        url: ha_settings.url.clone(),
+                                        token: ha_settings.token.clone(),
+                                    };
+                                    for pid in plugin_manager.running_ids_with_capability("ha_api") {
+                                        let _ = plugin_manager.send(&pid, &msg);
+                                    }
+                                }
                                 if let Some(setup_dlg) = &mut setup {
                                     setup_dlg.view.ha_configured = settings.configured();
                                     setup_dlg.view.ha_check = ha_check;
-                                    setup_dlg.view.door_enabled = settings.enabled == Some(true);
-                                    setup_dlg.view.allow_mic_override = settings.allow_mic_override;
-                                    setup_dlg.view.door_sensor.clone_from(&settings.door);
                                 }
                                 let applied =
                                     tx.send(Message::ReconfigureHa(settings.clone())).is_ok();
                                 if let Some(setup_dlg) = &mut setup
-                                    && (page == ha_dialog::Page::Protection
-                                        || (applied
-                                            && connection_changed
-                                            && setup_dlg.return_after_ha_connection()))
+                                    && applied
+                                    && connection_changed
+                                    && setup_dlg.return_after_ha_connection()
                                 {
                                     ha_dialog.take();
-                                    setup_dlg.feedback(if !applied {
-                                        "Door saved. Restart HexaAgent to apply protection."
-                                    } else if page == ha_dialog::Page::Protection {
-                                        "Door saved and protection enabled."
-                                    } else {
-                                        "Home Assistant connection verified and saved."
-                                    });
+                                    setup_dlg.feedback(
+                                        "Home Assistant connection verified and saved.",
+                                    );
                                     setup_dlg.restore_window();
                                     return;
                                 }
                                 dialog.saved(settings);
                                 if !applied {
                                     dialog.message(
-                                        "Saved. Restart HexaAgent to apply door protection.",
+                                        "Saved. Restart HexaAgent to apply Home Assistant settings.",
                                     );
                                 }
                             }
@@ -1558,32 +1531,6 @@ pub(super) fn run(
                             }
                             dialog.feedback(feedback);
                         }
-                        SetupAction::SetMicrophone(enabled) => {
-                            let command = if enabled {
-                                status.can_unmute().then_some(Command::Unmute)
-                            } else {
-                                can_mute(&status).then_some(Command::Mute)
-                            };
-                            if let Some(command) = command.filter(|_| !failed) {
-                                tx.send(Message::Local(command)).context("Audio worker stopped")?;
-                            }
-                        }
-                        SetupAction::ChangeShortcut => {
-                            let current = shortcut.as_ref().context("Shortcut unavailable")?;
-                            let editor = Recorder::new(
-                                dialog.window.clone(),
-                                &current.binding,
-                                "Change microphone shortcut",
-                                theme_mode,
-                                dialog.is_focused(),
-                            );
-                            recorder = Some(editor);
-                        }
-                        SetupAction::DisableShortcut => {
-                            apply_binding(&mut shortcut, &path, "")?;
-                            shortcut_issue = None;
-                            dialog.view.shortcut = shortcut_row(shortcut.as_ref(), shortcut_issue);
-                        }
                         SetupAction::AddHaShortcut | SetupAction::EditHaShortcutTarget(_) => {
                             let edit_action = match action {
                                 SetupAction::EditHaShortcutTarget(index) => Some(index),
@@ -1653,17 +1600,6 @@ pub(super) fn run(
                             apply_ha(&mut shortcut, &path, bindings, Some(index), None)?;
                             dialog.view.set_ha_bindings(bindings.clone());
                             dialog.feedback(format!("Removed '{chord}'."));
-                        }
-                        SetupAction::RetryAudio => {
-                            tx.send(Message::RefreshAudio)
-                                .context("Audio worker stopped")?;
-                        }
-                        #[cfg(any(windows, target_os = "macos"))]
-                        SetupAction::SoundSettings => {
-                            #[cfg(target_os = "macos")]
-                            macos_setup::open_sound_settings()?;
-                            #[cfg(windows)]
-                            Notifications::open_sound_settings()?;
                         }
                         SetupAction::SetLogin(enabled) => {
                             #[cfg(target_os = "macos")]
@@ -1735,58 +1671,6 @@ pub(super) fn run(
                                 .show_local(&LocalNotification::test(&status))?;
                             dialog.feedback("Check your desktop or notification center.");
                         }
-                        SetupAction::SetDoorProtection(enabled) => {
-                            anyhow::ensure!(!enabled || ha_settings.door.is_some(), "Choose a door sensor first");
-                            let mut settings = (*ha_settings).clone();
-                            settings.enabled = Some(enabled);
-                            settings.save(&path)?;
-                            dialog.view.door_enabled = enabled;
-                            ha_settings = Arc::new(settings.clone());
-                            tx.send(Message::ReconfigureHa(settings)).context("Agent worker stopped")?;
-                        }
-                        SetupAction::SetMicOverride(enabled) => {
-                            let mut settings = (*ha_settings).clone();
-                            settings.allow_mic_override = enabled;
-                            settings.save(&path)?;
-                            dialog.view.allow_mic_override = enabled;
-                            ha_settings = Arc::new(settings.clone());
-                            tx.send(Message::ReconfigureHa(settings)).context("Agent worker stopped")?;
-                        }
-                        SetupAction::SetRestoreFocus(enabled) => {
-                            let mut settings = (*ha_settings).clone();
-                            settings.restore_focus_on_close = enabled;
-                            settings.save(&path)?;
-                            dialog.view.restore_focus = enabled;
-                            ha_settings = Arc::new(settings.clone());
-                            tx.send(Message::ReconfigureHa(settings)).context("Agent worker stopped")?;
-                        }
-                        SetupAction::ChooseFocusTarget => {
-                            focus_request = focus_request.wrapping_add(1);
-                            let request = focus_request;
-                            let proxy = ha_proxy.clone();
-                            dialog.begin_focus_picker();
-                            if thread::Builder::new().name("desktop-targets".into()).spawn(move || {
-                                let result = focus_target::targets().map_err(|error| format!("{error:#}"));
-                                let _ = proxy.send_event(UiEvent::FocusTargets(window_id, request, result));
-                            }).is_err() {
-                                dialog.show_focus_targets(Err("Could not read desktop targets. Try again.".into()));
-                            }
-                        }
-                        SetupAction::SetFocusTarget(index) => {
-                            let selected = index.map(|index| {
-                                dialog.view.focus_targets.as_ref()
-                                    .and_then(|result| result.as_ref().ok())
-                                    .and_then(|targets| targets.get(index))
-                                    .cloned().context("Desktop target is unavailable")
-                            }).transpose()?;
-                            let mut settings = (*ha_settings).clone();
-                            settings.focus_on_open = selected.clone();
-                            settings.save(&path)?;
-                            dialog.view.focus_target = selected;
-                            dialog.finish_focus_picker();
-                            ha_settings = Arc::new(settings.clone());
-                            tx.send(Message::ReconfigureHa(settings)).context("Agent worker stopped")?;
-                        }
                         SetupAction::ShowTrayItem(item, shown) => {
                             let mut updated = tray_visibility.clone();
                             updated.set(item, shown);
@@ -1800,28 +1684,13 @@ pub(super) fn run(
                                 }
                             }
                         }
-                        SetupAction::ShowPluginTray(index, shown) => {
-                            if let Some(pid) = plugin_manager.plugin_id_at(index) {
-                                let mut updated = tray_visibility.clone();
-                                updated.set_plugin_shown(&pid, shown);
-                                updated.save(&path)?;
-                                tray_visibility = updated.clone();
-                                dialog.view.tray = updated.clone();
-                                if let Some(tray) = &indicator {
-                                    tray.sync_plugin_tray(&plugin_manager.snapshots(), &updated)?;
-                                }
-                            }
-                        }
-                        SetupAction::EditHa | SetupAction::EditProtection => {
+                        SetupAction::EditHa => {
                             let mut editor = ha_dialog::Dialog::new(
                                 dialog.window.clone(),
                                 (*ha_settings).clone(),
                                 ha_bindings.clone().unwrap_or_default(),
                                 shortcut.is_some() && ha_bindings.is_some(),
-                                match action {
-                                    SetupAction::EditProtection => ha_dialog::Page::Protection,
-                                    _ => ha_dialog::Page::Connection,
-                                },
+                                ha_dialog::Page::Connection,
                                 theme_mode,
                                 dialog.is_focused(),
                             );
@@ -1947,6 +1816,9 @@ pub(super) fn run(
                         SetupAction::AutomationSettings => macos_setup::open_automation_permissions()?,
                         SetupAction::SetPluginEnabled(index, enabled) => {
                             if let Some(stopped_id) = plugin_manager.set_enabled(index, enabled)? {
+                                if let Some(h) = shortcut.as_mut() {
+                                    h.clear_plugin_hotkeys(&stopped_id);
+                                }
                                 let _ = tx.send(Message::PluginHaRemove(stopped_id));
                             }
                             sync_plugin_ha_lifecycle(&plugin_manager, &tx);
@@ -1958,6 +1830,9 @@ pub(super) fn run(
                         }
                         SetupAction::RestartPlugin(index) => {
                             if let Some(pid) = plugin_manager.plugin_id_at(index) {
+                                if let Some(h) = shortcut.as_mut() {
+                                    h.clear_plugin_hotkeys(&pid);
+                                }
                                 let _ = tx.send(Message::PluginHaRemove(pid));
                             }
                             plugin_manager.restart(index);
@@ -1969,6 +1844,9 @@ pub(super) fn run(
                         }
                         SetupAction::UninstallPlugin(index) => {
                             let removed_id = plugin_manager.uninstall(index)?;
+                            if let Some(h) = shortcut.as_mut() {
+                                h.clear_plugin_hotkeys(&removed_id);
+                            }
                             let _ = tx.send(Message::PluginHaRemove(removed_id.clone()));
                             sync_plugin_ha_lifecycle(&plugin_manager, &tx);
                             let snaps = plugin_manager.snapshots();
@@ -2020,6 +1898,9 @@ pub(super) fn run(
                         }
                         SetupAction::RescanPlugins => {
                             for removed_id in plugin_manager.rescan(true) {
+                                if let Some(h) = shortcut.as_mut() {
+                                    h.clear_plugin_hotkeys(&removed_id);
+                                }
                                 let _ = tx.send(Message::PluginHaRemove(removed_id));
                             }
                             sync_plugin_ha_lifecycle(&plugin_manager, &tx);
@@ -2086,17 +1967,14 @@ pub(super) fn run(
                         }
                         SetupAction::EditHa
                         | SetupAction::AddHaShortcut
-                        | SetupAction::EditHaShortcutTarget(_)
-                        | SetupAction::EditProtection => "Could not open Home Assistant settings.",
+                        | SetupAction::EditHaShortcutTarget(_) => "Could not open Home Assistant settings.",
                         SetupAction::EditHaShortcutKeys(_) => "Could not open the shortcut recorder.",
                         SetupAction::SetHaShortcutNotify(..) | SetupAction::RemoveHaShortcut(_) => {
                             "Could not update the shortcut. Open the log for details."
                         }
-                        SetupAction::ShowTrayItem(..) | SetupAction::ShowPluginTray(..) => {
+                        SetupAction::ShowTrayItem(..) => {
                             "Could not apply menu bar settings. Open the log for details."
                         }
-                        SetupAction::SetDoorProtection(_) | SetupAction::SetMicOverride(_) => "Could not apply door privacy. Open the log for details.",
-                        SetupAction::SetFocusTarget(_) | SetupAction::SetRestoreFocus(_) => "Could not apply desktop switching settings. Open the log for details.",
                         SetupAction::EditMqtt | SetupAction::EditPower | SetupAction::EditExposure(_) => {
                             "Could not open device settings. Open the log for details."
                         }
@@ -2112,8 +1990,6 @@ pub(super) fn run(
                             "Could not save theme preference. Open the log for details."
                         }
                         SetupAction::RetryMqtt => "Could not retry MQTT. Open the log for details.",
-                        SetupAction::ChangeShortcut => "Could not open the shortcut recorder.",
-                        SetupAction::DisableShortcut => "Could not disable the shortcut.",
                         _ => "Could not apply this change. Open the log for details.",
                     };
                     if let Some(dialog) = &mut setup {
@@ -2337,7 +2213,6 @@ pub(super) fn run(
                         failed,
                         notification_prefs,
                         notifications: notifications.as_ref(),
-                        shortcut: shortcut_row(shortcut.as_ref(), shortcut_issue),
                         ha_bindings: ha_bindings.clone().unwrap_or_default(),
                         ha_shortcuts_available: shortcut.is_some() && ha_bindings.is_some(),
                         ha_settings: &ha_settings,
@@ -2491,7 +2366,6 @@ pub(super) fn run(
                             failed,
                             notification_prefs,
                             notifications: notifications.as_ref(),
-                            shortcut: shortcut_row(shortcut.as_ref(), shortcut_issue),
                             ha_bindings: ha_bindings.clone().unwrap_or_default(),
                             ha_shortcuts_available: shortcut.is_some() && ha_bindings.is_some(),
                             ha_settings: &ha_settings,

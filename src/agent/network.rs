@@ -137,11 +137,9 @@ fn is_transient_error(err: &ConnectionError) -> bool {
     )
 }
 
-// Old generations cannot authorize unmute after a settings change.
 pub(super) fn start_network(
     path: &Path,
     cfg: &Config,
-    set_topic: &str,
     power_topic: Option<&str>,
     availability: &str,
     generation: u64,
@@ -190,7 +188,6 @@ pub(super) fn start_network(
     let online_flag = network.online.clone();
     let overflow = network.overflow.clone();
     let log_path = path.to_owned();
-    let set_topic = set_topic.to_owned();
     let playback_topic = format!("hexa-agent/{}/playback/set", cfg.node);
     let notify_topic = inbound_notify::InboundNotify::enabled(cfg)
         .then(|| format!("hexa-agent/{}/notify/send", cfg.node));
@@ -242,9 +239,6 @@ pub(super) fn start_network(
                         Event::Incoming(Incoming::Publish(p)) => match p.topic.as_ref() {
                             topic if topic == HA_STATUS.as_bytes() => {
                                 !p.retain && p.payload.as_ref() == b"online"
-                            }
-                            topic if topic == set_topic.as_bytes() => {
-                                !p.retain && matches!(p.payload.as_ref(), b"ON" | b"OFF")
                             }
                             topic if topic == playback_topic.as_bytes() => {
                                 !p.retain
@@ -384,13 +378,13 @@ mod tests {
             Message::Disconnected(1, MqttStatus::Unreachable)
         ));
         assert!(overflow.load(Ordering::Acquire));
-        wake.send(Message::Local(Command::Mute)).unwrap();
+        wake.send(Message::Local(Command::CancelShutdown)).unwrap();
         assert_eq!(events.try_iter().count(), NETWORK_INBOX);
         let notices: Vec<_> = messages.try_iter().collect();
         assert_eq!(notices.len(), NETWORK_INBOX + 1);
         assert!(matches!(
             notices.last(),
-            Some(Message::Local(Command::Mute))
+            Some(Message::Local(Command::CancelShutdown))
         ));
     }
 
@@ -410,17 +404,9 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("hexa-agent-mqtt-{}.toml", std::process::id()));
         let availability = "hexa-agent/test/availability";
-        let set_topic = "hexa-agent/test/set";
         let power_topic = "hexa-agent/test/power/set";
-        let (mut network, status) = start_network(
-            &path,
-            &cfg,
-            set_topic,
-            Some(power_topic),
-            availability,
-            42,
-            wake,
-        );
+        let (mut network, status) =
+            start_network(&path, &cfg, Some(power_topic), availability, 42, wake);
         assert_eq!(status, MqttStatus::Connecting);
         let mut broker = accept_broker(&listener)?;
         assert_eq!(read_packet(&mut broker)?.0, 0x10); // CONNECT
@@ -437,14 +423,13 @@ mod tests {
             Message::Mqtt(42, Event::Incoming(Incoming::ConnAck(_)))
         ));
         let topics = [
-            SubscribeFilter::new(set_topic.into(), Q),
             SubscribeFilter::new(HA_STATUS.into(), Q),
             SubscribeFilter::new(power_topic.into(), QoS::AtMostOnce),
         ];
         network.client.try_subscribe_many(topics)?;
         let (header, body) = read_packet(&mut broker)?;
         assert_eq!(header, 0x82); // SUBSCRIBE
-        broker.write_all(&[0x90, 5, body[0], body[1], 1, 1, 0])?; // SUBACK
+        broker.write_all(&[0x90, 4, body[0], body[1], 1, 0])?; // SUBACK
         assert!(matches!(
             receive()?,
             Message::Mqtt(42, Event::Outgoing(Outgoing::Subscribe(_)))
@@ -452,16 +437,6 @@ mod tests {
         assert!(matches!(
             receive()?,
             Message::Mqtt(42, Event::Incoming(Incoming::SubAck(_)))
-        ));
-        let mut publish = vec![0x30, (2 + set_topic.len() + 3) as u8];
-        publish.extend_from_slice(&(set_topic.len() as u16).to_be_bytes());
-        publish.extend_from_slice(set_topic.as_bytes());
-        publish.extend_from_slice(b"OFF");
-        broker.write_all(&publish)?;
-        assert!(matches!(
-            receive()?,
-            Message::Mqtt(42, Event::Incoming(Incoming::Publish(message)))
-                if message.topic == set_topic && message.payload.as_ref() == b"OFF"
         ));
         let mut publish = vec![0x31, (2 + power_topic.len() + 2) as u8];
         publish.extend_from_slice(&(power_topic.len() as u16).to_be_bytes());
@@ -516,15 +491,8 @@ mod tests {
         let (wake, notices) = mpsc::channel();
         let path =
             std::env::temp_dir().join(format!("hexa-agent-mqtt-auth-{}.toml", std::process::id()));
-        let (mut network, status) = start_network(
-            &path,
-            &cfg,
-            "hexa-agent/test/set",
-            None,
-            "hexa-agent/test/availability",
-            7,
-            wake,
-        );
+        let (mut network, status) =
+            start_network(&path, &cfg, None, "hexa-agent/test/availability", 7, wake);
         assert_eq!(status, MqttStatus::Connecting);
         let mut broker = accept_broker(&listener)?;
         let (packet_type, connect_body) = read_packet(&mut broker)?;

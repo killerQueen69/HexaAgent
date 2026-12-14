@@ -47,8 +47,7 @@ fn check_access() -> Result<()> {
     let trusted = unsafe { AXIsProcessTrusted() } != 0;
     ensure!(
         trusted,
-        "Allow HexaAgent in {}, then refresh.",
-        crate::macos_key_access::settings_name()
+        "Allow HexaAgent in System Settings -> Privacy & Security -> Accessibility, then refresh."
     );
     Ok(())
 }

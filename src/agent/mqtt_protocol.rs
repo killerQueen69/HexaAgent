@@ -1,6 +1,6 @@
 //! MQTT broker state, subscription lifecycle, topic naming, and HA discovery payloads.
 use super::{MqttStatus, Q};
-use crate::mqtt_config::{Config, Entity, EntityCategory};
+use crate::mqtt_config::{Config, EntityCategory};
 use rumqttc::SubscribeReasonCode;
 use serde_json::json;
 use std::time::{Duration, Instant, SystemTime};
@@ -101,51 +101,17 @@ impl MqttDeadlines {
 
 pub(super) struct Topics {
     pub(super) base: String,
-    pub(super) set: String,
-    pub(super) state: String,
     pub(super) availability: String,
-    pub(super) discovery: String,
 }
 
 impl Topics {
     pub(super) fn for_node(node: &str) -> Self {
         let base = format!("hexa-agent/{node}");
         Self {
-            set: format!("{base}/set"),
-            state: format!("{base}/state"),
             availability: format!("{base}/availability"),
-            discovery: format!("homeassistant/switch/hexa_agent_{node}/config"),
             base,
         }
     }
-}
-
-pub(super) fn discovery_config(cfg: &Config, set: &str, state: &str, availability: &str) -> String {
-    let node = &cfg.node;
-    let mut config = json!({
-        "name": "Microphone",
-        "device": mqtt_device(cfg),
-        "origin": mqtt_origin(),
-        "unique_id": format!("hexa_agent_{node}"),
-        "default_entity_id": format!("switch.{node}_microphone"),
-        "command_topic": set,
-        "state_topic": state,
-        "availability": [
-            {"topic": availability},
-            {"topic": state, "value_template": "{{ 'online' if value in ['ON', 'OFF'] else 'offline' }}"},
-        ],
-        "availability_mode": "all",
-        "payload_on": "ON",
-        "payload_off": "OFF",
-        "payload_available": "online",
-        "payload_not_available": "offline",
-        "optimistic": false,
-        "retain": false,
-        "qos": 1,
-        "icon": "mdi:microphone",
-    });
-    apply_category(&mut config, Entity::Microphone.ha_category());
-    config.to_string()
 }
 
 pub(super) fn mqtt_device(cfg: &Config) -> serde_json::Value {

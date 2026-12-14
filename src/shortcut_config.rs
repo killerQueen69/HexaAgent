@@ -2,9 +2,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+M";
-const LEGACY_DEFAULT: &str = "Ctrl+Alt+Shift+M";
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HaBinding {
     pub chord: String,
@@ -12,10 +9,6 @@ pub struct HaBinding {
     pub action: crate::home_assistant::Action,
     #[serde(default)]
     pub notify: bool,
-}
-#[derive(Deserialize)]
-struct Config {
-    hotkey: Option<String>,
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -55,36 +48,6 @@ pub fn parse_native(binding: &str) -> Result<global_hotkey::hotkey::HotKey> {
     Ok(hotkey)
 }
 
-// A UI preference is kept separately from MQTT credentials and installer-owned
-// config.toml, so a reinstall cannot silently reset the selected shortcut.
-pub fn load(path: &Path) -> Result<String> {
-    match fs::read(path.with_file_name("hotkey.json")) {
-        Ok(bytes) => {
-            return serde_json::from_slice::<String>(&bytes).context("Invalid hotkey.json");
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let cfg: Config = match fs::read_to_string(path) {
-        Ok(s) => toml::from_str(&s).map_err(|_| anyhow::anyhow!("Invalid config.toml"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config { hotkey: None },
-        Err(e) => return Err(e.into()),
-    };
-    let binding = cfg.hotkey.as_deref().unwrap_or(DEFAULT_HOTKEY).trim();
-    // The exact old example default migrates once, unless the user chose it in the menu.
-    Ok(if binding == LEGACY_DEFAULT {
-        DEFAULT_HOTKEY
-    } else {
-        binding
-    }
-    .to_owned())
-}
-pub fn save(path: &Path, binding: &str) -> Result<()> {
-    let dest = path.with_file_name("hotkey.json");
-    crate::atomic_file::replace(&dest, &serde_json::to_vec(binding)?)?;
-    Ok(())
-}
-
 pub fn load_ha(path: &Path) -> Result<Vec<HaBinding>> {
     let file = path.with_file_name("ha-shortcuts.json");
     match fs::read(file) {
@@ -104,7 +67,7 @@ pub fn save_ha(path: &Path, bindings: &[HaBinding]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn default_migration_and_persistence() -> Result<()> {
+    fn ha_shortcuts_persistence() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "hexa-agent-hotkey-test-{}-{}",
             std::process::id(),
@@ -115,17 +78,6 @@ mod tests {
         fs::create_dir(&dir)?;
         let path = dir.join("config.toml");
         let result = (|| -> Result<()> {
-            fs::write(&path, "node = 'mac'\n")?;
-            assert_eq!(load(&path)?, DEFAULT_HOTKEY);
-            fs::write(&path, "hotkey = 'Ctrl+Alt+Shift+M'\n")?;
-            assert_eq!(load(&path)?, DEFAULT_HOTKEY);
-            fs::write(&path, "hotkey = 'Ctrl+Shift+F9'\n")?;
-            assert_eq!(load(&path)?, "Ctrl+Shift+F9");
-            save(&path, LEGACY_DEFAULT)?;
-            assert_eq!(load(&path)?, LEGACY_DEFAULT);
-            save(&path, "")?;
-            assert_eq!(load(&path)?, "");
-            assert_eq!(fs::read_to_string(&path)?, "hotkey = 'Ctrl+Shift+F9'\n");
             assert!(load_ha(&path)?.is_empty());
             let bindings = [
                 HaBinding {
@@ -145,18 +97,16 @@ mod tests {
             assert_eq!(load_ha(&path)?, bindings);
             save_ha(&path, &bindings[1..])?;
             assert_eq!(load_ha(&path)?, bindings[1..]);
-            // Legacy JSON without `notify` field defaults to false.
             fs::write(
                 path.with_file_name("ha-shortcuts.json"),
-                br#"[{"chord":"Ctrl+Shift+L","entity_id":"light.desk","action":"toggle"}]"#,
+                r#"[{"chord":"Ctrl+Shift+L","entity_id":"light.desk","action":"toggle"}]"#,
             )?;
-            let legacy = load_ha(&path)?;
-            assert_eq!(legacy.len(), 1);
-            assert!(!legacy[0].notify);
-            assert_eq!(load(&path)?, "");
+            let loaded = load_ha(&path)?;
+            assert_eq!(loaded.len(), 1);
+            assert!(!loaded[0].notify);
             Ok(())
         })();
-        let _ = fs::remove_dir_all(dir);
+        fs::remove_dir_all(dir)?;
         result
     }
 }

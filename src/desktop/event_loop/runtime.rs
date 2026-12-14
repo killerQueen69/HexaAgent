@@ -189,7 +189,6 @@ pub(super) struct SetupViewInput<'a> {
     pub(super) failed: bool,
     pub(super) notification_prefs: NotificationPreferences,
     pub(super) notifications: Option<&'a Notifications>,
-    pub(super) shortcut: setup_dialog::ShortcutRow,
     pub(super) ha_bindings: Vec<HaBinding>,
     pub(super) ha_shortcuts_available: bool,
     pub(super) ha_settings: &'a HaSettings,
@@ -214,19 +213,12 @@ pub(super) fn setup_view(input: SetupViewInput<'_>) -> setup_dialog::View {
         notification: notification_state(input.notifications),
         notification_prefs: input.notification_prefs,
         notification_summary: notification_summary(input.notification_prefs),
-        shortcut: input.shortcut,
         ha_bindings: input.ha_bindings,
         ha_shortcuts_available: input.ha_shortcuts_available,
         shortcuts_offset: 0,
         confirm_remove_shortcut: None,
         ha_configured: input.ha_settings.configured(),
         ha_check: input.ha_check,
-        door_sensor: input.ha_settings.door.clone(),
-        door_enabled: input.ha_settings.enabled == Some(true),
-        allow_mic_override: input.ha_settings.allow_mic_override,
-        focus_target: input.ha_settings.focus_on_open.clone(),
-        restore_focus: input.ha_settings.restore_focus_on_close,
-        focus_targets: None,
         exposure: input.exposure.groups.clone(),
         exposure_summary: input.exposure.summary.clone(),
         commands: input.exposure.commands.clone(),
@@ -270,26 +262,6 @@ pub(super) fn exposure(cfg: &Config) -> ExposureState {
         summary: format!("{enabled} of {total} entities enabled"),
         commands: cfg.custom_commands.clone(),
         preset: cfg.matching_preset(),
-    }
-}
-
-pub(super) fn shortcut_row(
-    shortcut: Option<&Shortcut>,
-    issue: Option<&str>,
-) -> setup_dialog::ShortcutRow {
-    let binding = shortcut
-        .map(|shortcut| shortcut.binding.as_str())
-        .unwrap_or("");
-    setup_dialog::ShortcutRow {
-        detail: issue
-            .unwrap_or(if binding.is_empty() {
-                "Disabled"
-            } else {
-                binding
-            })
-            .into(),
-        editable: shortcut.is_some(),
-        enabled: !binding.is_empty(),
     }
 }
 
@@ -399,25 +371,13 @@ mod tests {
         cfg.apply_preset(ExposurePreset::Minimal);
         let min = exposure(&cfg);
         assert_eq!(min.preset, Some(ExposurePreset::Minimal));
-        assert!(min.summary.starts_with("1 of "));
+        assert!(min.summary.starts_with("2 of "));
 
         cfg.apply_preset(ExposurePreset::Everything);
         cfg.metric_interval_secs = 15;
         let all = exposure(&cfg);
         assert_eq!(all.preset, Some(ExposurePreset::Everything));
         assert!(all.groups.iter().any(|g| g.contains("every 15 s")));
-    }
-
-    #[test]
-    fn shortcut_row_handles_unavailable_and_issue_override() {
-        let missing = shortcut_row(None, None);
-        assert_eq!(missing.detail, "Disabled");
-        assert!(!missing.editable);
-        assert!(!missing.enabled);
-
-        let blocked = shortcut_row(None, Some("Wayland unsupported"));
-        assert_eq!(blocked.detail, "Wayland unsupported");
-        assert!(!blocked.editable);
     }
 
     #[test]
