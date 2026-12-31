@@ -1,0 +1,27 @@
+accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "0BSD", "Unlicense", "BSL-1.0"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+ignore-dev-dependencies = true
+
+[libloading]
+accepted = ["ISC"]
+
+[option-ext]
+accepted = ["MPL-2.0"]
+
+[ring]
+accepted = ["ISC"]
+
+[rustls-webpki]
+accepted = ["ISC"]
+
+[subtle]
+accepted = ["BSD-3-Clause"]
+
+[target-lexicon]
+accepted = ["Apache-2.0 WITH LLVM-exception"]
+
+[untrusted]
+accepted = ["ISC"]
+
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]

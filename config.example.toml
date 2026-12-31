@@ -1,0 +1,87 @@
+# HexaAgent host configuration (`config.toml`).
+# Configure Home Assistant, MQTT, entities, commands, widgets, and plugins in the HexaAgent UI.
+# Plugin-specific settings (Hexa-MicPrivacy, LocalSend, HexaFlow, Hexa-KVM) live under `plugins/<id>/data/`.
+
+# Master toggle for Home Assistant, MQTT, host mic/camera monitoring, and HA-dependent plugins.
+# Set to `false` to run in Plugins-only mode.
+host_features = true
+
+# Enable the authenticated localhost bridge for native OS widgets and `hexa-agent widget` CLI.
+widgets_enabled = false
+
+# Optional MQTT broker connection for Home Assistant entities and controls.
+host = "" # Set under Connections → MQTT broker, or enter broker IP/hostname here
+port = 1883
+username = ""
+password = ""
+# node = "linux" # optional; defaults to pc on Windows, mac on macOS, linux on Linux
+
+# Enable TLS and set the port to your broker's TLS port (commonly 8883).
+tls = false
+# tls_ca_file = "broker-ca.pem" # Optional PEM CA certificate, relative to this file or absolute
+
+# Opt in under HA Entities → Power controls → Power settings or set any flag here. All default to disabled.
+# remote_lock = false
+# remote_sleep = false
+# remote_display_off = false
+# remote_restart = false
+# remote_shutdown = false
+# remote_wake = false
+# wake_mac = "00:11:22:33:44:55" # Detect or edit in Power settings (comma-separated for multiple adapters)
+# mqtt_power_switch = false # Requires Wake-on-LAN, remote shutdown, and MQTT
+
+# How often to publish selected hardware readings, from 5 to 3600 seconds.
+# metric_interval_secs = 30
+
+# Built-in MPD server port for native Home Assistant media_player integration (active when `media_player = true`).
+# A random 128-bit password is generated automatically and stored in your OS keychain unless set here.
+# mpd_port = 6600
+# mpd_password = ""
+
+# Optional per-entity overrides. Manage these under HA Entities.
+# [entities]
+# microphone_use = false # Share active recording app names with Home Assistant.
+# camera_use = false # Share active camera app names with Home Assistant.
+# speaker_mute = false
+# speaker_volume = false
+# play_pause = false
+# previous_track = false
+# next_track = false
+# media_player = false # Expose built-in MPD media_player + metadata/controls to Home Assistant.
+# cpu_usage = false
+# cpu_temperature = false
+# gpu_usage = false
+# gpu_temperature = false
+# chip_temperature = false
+# ram_usage = false
+# disk_usage = false
+# battery = false
+# ac_power = false # Binary sensors for AC power connected and battery charging (where supported).
+# lid_state = false # Binary sensor for laptop lid open/closed state (where supported).
+# session = false # Desktop session events (login, logout, session_end, lock, unlock) and lock state sensor.
+# user_idle = false # User input idle duration and last active timestamp sensors.
+# active_window = false # Frontmost application name sensor.
+# active_window_title = false # Privacy toggle: also expose active window title.
+# network = false # Active network interface type (ethernet/wifi), Wi-Fi SSID, and local IP sensors.
+# notifications = false # Receive Home Assistant notifications with optional images and action buttons.
+# custom_commands = false # Master toggle for opt-in [[custom_commands]] below (defaults to true when defined).
+
+# Explicit, opt-in custom commands exposed as Home Assistant button entities (managed under Commands).
+# Each entry must specify exactly one of: url (http/https), program (+ optional args/working_dir/timeout_secs), or keys.
+# [[custom_commands]]
+# id = "open_ha"
+# name = "Open Home Assistant"
+# icon = "mdi:home-assistant"
+# url = "https://homeassistant.local:8123"
+#
+# [[custom_commands]]
+# id = "toggle_discord_mute"
+# name = "Toggle Discord Mute"
+# keys = "Ctrl+Shift+M"
+#
+# [[custom_commands]]
+# id = "run_backup"
+# name = "Run Backup"
+# program = "/usr/local/bin/backup.sh"
+# args = ["--quick"]
+# timeout_secs = 60

@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="570" viewBox="0 0 980 570" role="img" aria-label="HexaAgent Plugins vs. Open-Source Reference Projects">
+  <rect x="0.5" y="0.5" width="979" height="569" rx="14" fill="#0b1117" stroke="#1e2d3c"/>
+  <text x="26" y="34" fill="#edf4fa" font-size="17" font-weight="700" letter-spacing="-0.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">HexaAgent Plugins vs. Open-Source Reference Projects</text>
+  <text x="26" y="51" fill="#8fa8be" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Headless Rust sidecars sharing HexaAgent's host UI vs. standalone desktop apps on the same machines</text>
+  <rect x="26.0" y="61" width="10" height="10" rx="2.5" fill="#2dbbed"/><text x="41.0" y="70" fill="#c8daea" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">HexaAgent plugins</text><rect x="168.1" y="61" width="10" height="10" rx="2.5" fill="#4c6479"/><text x="183.1" y="70" fill="#c8daea" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Primary reference</text><rect x="310.2" y="61" width="10" height="10" rx="2.5" fill="#f59e0b"/><text x="325.2" y="70" fill="#c8daea" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Secondary reference</text>
+  <line x1="26" y1="84" x2="954" y2="84" stroke="#1e2d3c" stroke-width="1"/>
+  <text x="26" y="108" fill="#edf4fa" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Idle RAM (MiB)</text>
+  <text x="26" y="124" fill="#8fa8be" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Lower is better · FP (macOS) / PrivWS (Win 11)</text>
+  <line x1="158.0" y1="138" x2="158.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="158.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">0</text>
+  <line x1="208.0" y1="138" x2="208.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="208.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">25</text>
+  <line x1="258.0" y1="138" x2="258.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="258.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">50</text>
+  <line x1="308.0" y1="138" x2="308.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="308.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">75</text>
+  <line x1="358.0" y1="138" x2="358.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="358.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">100</text>
+  <text x="26" y="155" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend · macOS (FP)</text>
+  <text x="150" y="171" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-localsend</text>
+  <rect x="158" y="161" width="6.0" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="171.0" y="171" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">3.00 MiB (6.3× less)</text>
+  <text x="150" y="191" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend 1.18</text>
+  <rect x="158" y="181" width="38.0" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="203.0" y="191" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">19.0 MiB (hidden)</text>
+  <text x="26" y="225" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend · Win 11 (PrivWS)</text>
+  <text x="150" y="241" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-localsend</text>
+  <rect x="158" y="231" width="3.5" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="168.5" y="241" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">0.93 MiB (68× less)</text>
+  <text x="150" y="261" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend 1.17</text>
+  <rect x="158" y="251" width="126.1" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="291.1" y="261" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">63.0 MiB</text>
+  <text x="26" y="295" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">File Rules · macOS (FP)</text>
+  <text x="150" y="311" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-flow</text>
+  <rect x="158" y="301" width="8.4" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="173.4" y="311" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">4.20 MiB (21× less)</text>
+  <text x="150" y="331" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Forel v1.3.0</text>
+  <rect x="158" y="321" width="180.0" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="345.0" y="331" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">90.0 MiB</text>
+  <text x="26" y="365" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">KVM · macOS (FP)</text>
+  <text x="150" y="381" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-kvm</text>
+  <rect x="158" y="371" width="9.4" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="174.4" y="381" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">4.72 MiB (1.3× less)</text>
+  <text x="150" y="401" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">lan-mouse daemon</text>
+  <rect x="158" y="391" width="12.3" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="177.3" y="401" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">6.17 MiB (GUI: 223)</text>
+  <text x="26" y="435" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">KVM · Win 11 (PrivWS)</text>
+  <text x="150" y="451" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-kvm</text>
+  <rect x="158" y="441" width="3.5" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="168.5" y="451" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">1.24 MiB</text>
+  <text x="150" y="471" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Deskflow 1.26</text>
+  <rect x="158" y="461" width="5.0" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="170.0" y="471" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">2.52 MiB (2.0×)</text>
+  <text x="150" y="491" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">lan-mouse daemon</text>
+  <rect x="158" y="481" width="18.8" height="14" rx="3.5" fill="#f59e0b"/>
+  <text x="183.8" y="491" fill="#fbbf24" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">9.38 MiB (7.6×)</text>
+  <line x1="490" y1="96" x2="490" y2="528" stroke="#1e2d3c" stroke-width="1"/>
+  <text x="506" y="108" fill="#edf4fa" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">On-disk size (MiB)</text>
+  <text x="506" y="124" fill="#8fa8be" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Lower is better · Plugin binary vs standalone app</text>
+  <line x1="630.0" y1="138" x2="630.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="630.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">0</text>
+  <line x1="683.0" y1="138" x2="683.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="683.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">20</text>
+  <line x1="736.0" y1="138" x2="736.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="736.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">40</text>
+  <line x1="789.0" y1="138" x2="789.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="789.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">60</text>
+  <line x1="842.0" y1="138" x2="842.0" y2="504" stroke="#16222e" stroke-width="1"/>
+  <text x="842.0" y="519" fill="#6b859c" font-size="10" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">80</text>
+  <text x="506" y="155" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend · macOS</text>
+  <text x="622" y="171" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-localsend</text>
+  <rect x="630" y="161" width="8.4" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="645.4" y="171" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">3.17 MiB (18× less)</text>
+  <text x="622" y="191" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend 1.18</text>
+  <rect x="630" y="181" width="153.4" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="790.4" y="191" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">57.9 MiB</text>
+  <text x="506" y="225" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend · Win 11</text>
+  <text x="622" y="241" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-localsend</text>
+  <rect x="630" y="231" width="8.7" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="645.7" y="241" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">3.29 MiB (14× less)</text>
+  <text x="622" y="261" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">LocalSend 1.17</text>
+  <rect x="630" y="251" width="122.9" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="759.9" y="261" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">46.4 MiB</text>
+  <text x="506" y="295" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">File Rules · macOS</text>
+  <text x="622" y="311" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-flow</text>
+  <rect x="630" y="301" width="7.0" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="644.0" y="311" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">2.66 MiB (6.5× less)</text>
+  <text x="622" y="331" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Forel v1.3.0</text>
+  <rect x="630" y="321" width="45.6" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="682.6" y="331" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">17.2 MiB</text>
+  <text x="506" y="365" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">KVM · macOS</text>
+  <text x="622" y="381" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-kvm</text>
+  <rect x="630" y="371" width="5.1" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="642.1" y="381" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">1.91 MiB (24× less)</text>
+  <text x="622" y="401" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">lan-mouse v0.12</text>
+  <rect x="630" y="391" width="120.4" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="757.4" y="401" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">45.4 MiB</text>
+  <text x="506" y="435" fill="#c8daea" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">KVM · Win 11</text>
+  <text x="622" y="451" fill="#edf4fa" font-size="11" font-weight="600" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">hexa-kvm</text>
+  <rect x="630" y="441" width="5.3" height="14" rx="3.5" fill="#2dbbed"/>
+  <text x="642.3" y="451" fill="#57ccf5" font-size="11" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">2.01 MiB</text>
+  <text x="622" y="471" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Deskflow 1.26</text>
+  <rect x="630" y="461" width="115.1" height="14" rx="3.5" fill="#4c6479"/>
+  <text x="752.1" y="471" fill="#c8daea" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">43.4 MiB (22×)</text>
+  <text x="622" y="491" fill="#8fa8be" font-size="11" font-weight="400" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">lan-mouse v0.12</text>
+  <rect x="630" y="481" width="194.2" height="14" rx="3.5" fill="#f59e0b"/>
+  <text x="831.2" y="491" fill="#fbbf24" font-size="11" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric:tabular-nums">73.3 MiB (36×)</text>
+  <text x="26" y="540" fill="#6b859c" font-size="10.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Linux WSL2 reference idle: LocalSend 1.19.1 = 233.4 MiB PSS / 87.6 MiB disk; lan-mouse daemon = 14.7 MiB PSS / 13.3 MiB AppImage.</text><text x="26" y="555" fill="#6b859c" font-size="10.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">Hexa-MicPrivacy (original plugin): 3.4-5.6 MiB FP on macOS (2.35 MiB bin) and 1.29 MiB PrivWS on Windows 11 (1.48 MiB bin).</text>
+</svg>

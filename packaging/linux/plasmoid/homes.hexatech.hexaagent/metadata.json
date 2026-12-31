@@ -1,0 +1,19 @@
+{
+  "KPlugin": {
+    "Authors": [
+      {
+        "Email": "support@hexatech.homes",
+        "Name": "Hexa Tech"
+      }
+    ],
+    "Category": "System Information",
+    "Description": "Trigger Home Assistant buttons, toggle switches, and view live sensors via HexaAgent.",
+    "Icon": "hexa-agent",
+    "Id": "homes.hexatech.hexaagent",
+    "License": "MIT",
+    "Name": "HexaAgent Widgets",
+    "Version": "0.1.0"
+  },
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

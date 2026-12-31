@@ -1,0 +1,8 @@
+{
+  "uuid": "hexa-agent@hexatech.homes",
+  "name": "HexaAgent Quick Settings",
+  "description": "Trigger Home Assistant buttons, toggle switches, and view live sensors from GNOME Quick Settings.",
+  "shell-version": ["45", "46", "47", "48"],
+  "version": 1,
+  "url": "https://github.com/killerQueen69/HexaAgent"
+}

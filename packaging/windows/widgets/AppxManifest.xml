@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap10 com rescap">
+
+  <Identity
+    Name="HexaTech.HexaAgent"
+    Publisher="CN=HexaAgent Release"
+    Version="@MSIX_VERSION@"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>HexaAgent</DisplayName>
+    <PublisherDisplayName>Hexa Tech</PublisherDisplayName>
+    <Logo>hexa-agent.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="HexaAgent" Executable="hexa-agent.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="HexaAgent"
+        Description="Home Assistant desktop controls and native widgets"
+        BackgroundColor="transparent"
+        Square150x150Logo="hexa-agent.png"
+        Square44x44Logo="hexa-agent.png"
+        AppListEntry="none" />
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="hexa-agent.exe" Arguments="--background -Embedding" DisplayName="HexaAgent Widget Provider">
+              <com:Class Id="A7E4C912-3B8D-4F1E-9C62-81D5E3A047B1" DisplayName="HexaAgentWidgetProvider" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+        <uap3:Extension Category="windows.appExtension">
+          <uap3:AppExtension
+            Name="com.microsoft.windows.widgets"
+            DisplayName="HexaAgent"
+            Id="HexaAgentWidgets"
+            PublicFolder="Public">
+            <uap3:Properties>
+              <WidgetProvider>
+                <ProviderIcons>
+                  <Icon Path="hexa-agent.png" />
+                </ProviderIcons>
+                <Activation>
+                  <CreateInstance ClassId="A7E4C912-3B8D-4F1E-9C62-81D5E3A047B1" />
+                </Activation>
+                <Definitions>
+                  <Definition
+                    Id="HexaSingleEntity"
+                    DisplayName="Home Assistant Control"
+                    Description="Trigger a button, toggle a switch, or monitor a live Home Assistant sensor."
+                    AllowMultiple="true">
+                    <Capabilities>
+                      <Capability>
+                        <Size Name="small" />
+                      </Capability>
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons>
+                        <Icon Path="hexa-agent.png" />
+                      </Icons>
+                      <Screenshots>
+                        <Screenshot Path="hexa-agent.png" DisplayAltText="HexaAgent Control Widget" />
+                      </Screenshots>
+                    </ThemeResources>
+                  </Definition>
+                  <Definition
+                    Id="HexaDashboard"
+                    DisplayName="Home Assistant Dashboard"
+                    Description="View live Home Assistant sensors and trigger configured buttons and switches."
+                    AllowMultiple="true">
+                    <Capabilities>
+                      <Capability>
+                        <Size Name="medium" />
+                        <Size Name="large" />
+                      </Capability>
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons>
+                        <Icon Path="hexa-agent.png" />
+                      </Icons>
+                      <Screenshots>
+                        <Screenshot Path="hexa-agent.png" DisplayAltText="HexaAgent Dashboard Widget" />
+                      </Screenshots>
+                    </ThemeResources>
+                  </Definition>
+                </Definitions>
+              </WidgetProvider>
+            </uap3:Properties>
+          </uap3:AppExtension>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

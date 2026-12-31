@@ -1,0 +1,5 @@
+[advisories]
+# Transitive dependency of ab_glyph 0.2.32 (latest); informational unmaintained
+# notice with no vulnerability, only used to parse trusted local fonts.
+# tao 0.34.4 is pinned in Cargo.toml and only runs in live desktop sessions.
+ignore = ["RUSTSEC-2026-0192", "RUSTSEC-2026-0717"]

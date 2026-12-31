@@ -1,0 +1,8 @@
+protocol = 1
+id = "kvm"
+name = "Hexa-KVM"
+version = "0.1.0"
+description = "LAN software KVM for sharing mouse, keyboard, and clipboard across devices"
+bin = "hexa-kvm"
+autostart = true
+capabilities = ["ui", "tray", "notifications", "clipboard", "hotkey", "ha"]
